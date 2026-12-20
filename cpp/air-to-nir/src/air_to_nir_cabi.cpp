@@ -322,7 +322,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     opts.push_ubo_with_preamble = !spx;
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
-    opts.storage_16bit = ctx->dev_info.props.storage_16bit;
+    // A680's graphics path publishes one R32_UINT buffer descriptor.
+    // IR3 uses this flag for SSBO size units, independently of half ALU.
+    opts.storage_16bit = !spx && ctx->dev_info.props.storage_16bit;
     // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (no dedicated FMT6_8_UINT slot+1
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
@@ -641,7 +643,7 @@ const char *nm_air_compiler_revision(void) {
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
 #ifdef NM_SPX_SPARSE_RA
-        tag += "-g6ubo1-pvt-live3";
+        tag += "-g6ubo2-pvt-live4-r32";
 #elif defined(NM_SPX_GEN6)
         tag += "-g6ubo1-nopvt-lim1";
 #endif

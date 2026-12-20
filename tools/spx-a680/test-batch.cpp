@@ -18,6 +18,7 @@ struct TestWire {
     } pd;
     NmVertexInputPayload vb{};
     NmFsPrefetchPayload pf{};
+    NmViewportScissorPayload vp{};
 };
 int main(){
     TestWire w{};
@@ -28,7 +29,7 @@ int main(){
     h.address_space_generation=1;h.command_count=5;h.resource_count=4;
     h.resources_offset=offsetof(TestWire,rs);h.resources_bytes=4*sizeof(w.rs[0]);
     h.commands_offset=offsetof(TestWire,c);h.commands_bytes=h.command_count*sizeof(*w.c);
-    h.payload_offset=offsetof(TestWire,pd);h.payload_bytes=sizeof(w.pd)+sizeof(w.vb)+sizeof(w.pf);
+    h.payload_offset=offsetof(TestWire,pd);h.payload_bytes=sizeof(w.pd)+sizeof(w.vb)+sizeof(w.pf)+sizeof(w.vp);
     h.relocs_offset=h.fences_offset=h.total_bytes;
     uint64_t addresses[]={rt,vs,fs,desc};
     for(int i=0;i<4;i++){
@@ -55,8 +56,66 @@ int main(){
         auto st=nm_command_batch_validate_opts(ptr,sizeof(w),1,0);
         if(st!=NM_EMIT_OK)return st;
         return nm::pm4::emit_gen6(ptr,w.h,l,out);};
+    // Reproduce the direct UBO release used by the Metal planner. Draw
+    // twice in one pass: an omitted binding must not alias a previous slot.
+    {
+        auto saved=w;
+        auto &e=w.pd.x;
+        p.color_write_mask=7;
+        p.vs_constlen_vec4s=8;e.vs_driver_param_offset_vec4=4;e.vs_driver_param_dwords=3;
+        auto &vp=w.vp;
+        vp.width=Width+8;vp.height=Height;vp.origin_x=-4;vp.zfar=1;vp.viewport_count=1;
+        vp.scissor_w=0;vp.scissor_h=0;
+        w.c[8]=w.c[4];w.c[4]=w.c[3];w.c[7]=w.c[3];
+        w.c[7].inline_args[1]|=5;w.c[7].inline_args[2]|=uint64_t(3)<<32;
+        w.c[3]={};w.c[3].opcode=NM_CMD_SET_SHADER_UBO;w.c[3].inline_args[0]=4;
+        w.c[3].inline_args[1]=3;w.c[3].inline_args[2]=desc+512;w.c[3].inline_args[3]=64;
+        w.c[5]=w.c[3];w.c[5].inline_args[2]=w.c[5].inline_args[3]=0;
+        w.c[6].opcode=NM_CMD_SET_VIEWPORT_SCISSOR;
+        w.c[6].payload_offset=offsetof(TestWire,vp)-offsetof(TestWire,pd);
+        w.c[6].payload_bytes=sizeof(vp);
+        h.command_count=9;h.commands_bytes=9*sizeof(w.c[0]);
+        const int status=run();
+        printf("composite UBO release + clipped draw rc=%d words=%zu segments=%zu\n",status,out.words.size(),out.segments.size());
+        if(status!=NM_EMIT_OK)return 78;
+        unsigned ubos=0,params=0,draws=0;
+        uint32_t tl=0,br=0,mask=0;
+        for(size_t j=0;j<out.words.size();){
+            auto hdr=out.words[j++];
+            unsigned n=(hdr>>28)==7 ? hdr&0x3fff : hdr&127;
+            assert(n<=out.words.size()-j);
+            if(hdr==pm4_pkt7_hdr(CP_LOAD_STATE6_FRAG,5)){
+                assert((out.words[j]&0x3fff)==3);
+                if(!ubos)assert(out.words[j+3]&&out.words[j+4]);
+                else assert(!out.words[j+3]&&!out.words[j+4]);
+                ++ubos;
+            }
+            if(hdr==pm4_pkt7_hdr(CP_LOAD_STATE6_GEOM,7)){
+                assert((out.words[j]&0x3fff)==4);
+                assert(out.words[j+4]==(params?5u:0u)&&out.words[j+5]==(params?3u:0u));++params;
+            }
+            if(hdr==pm4_pkt4_hdr(GRAS_SC_SCREEN_SCISSOR_TL(A6XX,0).reg,1))tl=out.words[j];
+            if(hdr==pm4_pkt4_hdr(GRAS_SC_SCREEN_SCISSOR_BR(A6XX,0).reg,1))br=out.words[j];
+            if(hdr==pm4_pkt4_hdr(REG_A6XX_RB_PS_OUTPUT_MASK,1))mask=out.words[j];
+            if(hdr==pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3)){
+                assert(mask==15);
+                if(draws++)assert(tl==0x10001&&br==0);
+            }
+            j+=n;
+        }
+        assert(ubos==2&&params==2&&draws==2);
+        e.vs_driver_param_offset_vec4=8;assert(run()!=NM_EMIT_OK&&out.words.empty());
+        e.vs_driver_param_offset_vec4=4;
+        w.c[5].inline_args[2]=desc;assert(run()!=NM_EMIT_OK&&out.words.empty());
+        w.c[5].inline_args[2]=0;w.c[5].inline_args[3]=64;
+        assert(run()!=NM_EMIT_OK&&out.words.empty());
+        w.c[5].inline_args[3]=0;vp.scissor_w=Width;vp.scissor_h=Height;
+        vp.origin_x=Width+1;assert(run()==NM_EMIT_OK);
+        w=saved;
+        puts("Gen6 direct state: bound -> zero UBO, clipped viewport, per-draw driver constants PASS");
+    }
     auto ok=run();if(ok!=NM_EMIT_OK)std::fprintf(stderr,"positive control status=%d\n",int(ok));
-    assert(ok==NM_EMIT_OK&&out.words.size()==492&&out.segments.size()==1);
+    assert(ok==NM_EMIT_OK&&out.words.size()==494&&out.segments.size()==1);
     auto reject=[&](){assert(run()!=NM_EMIT_OK);assert(out.words.empty() && out.segments.empty());};
     // 1,315 is a real large shader size, not a limit: only 64 blocks
     // should be preloaded. FS and VS addresses must remain independent.
@@ -147,6 +206,27 @@ int main(){
         w=save;
         puts("Gen6: reset VFD at bind, PSIZE PC/VPC agreement + 3 rejects PASS");
     }
+    // Blits used by the direct UBO staging path precede BEGIN_PASS.
+    {
+        auto save=w;
+        w.c[0]={};w.c[0].opcode=NM_CMD_BLIT_COPY_BUFFER;
+        h.command_count=1;h.commands_bytes=sizeof(w.c[0]);
+        auto a=w.c[0].inline_args;
+        a[0]=desc;a[1]=rt;a[2]=128;a[3]=3;a[4]=0;
+        assert(run()==NM_EMIT_OK);
+        a[2]=130;reject();a[2]=128;
+        a[3]=1;reject();a[3]=3;
+        a[0]=desc+4096-64;reject();a[0]=desc;
+        w.c[0].opcode=NM_CMD_BLIT_COPY_TEXTURE;
+        a[2]=8ull|(4ull<<32);a[3]=64ull|(128ull<<32);
+        a[4]=NM_FMT_BGRA8_UNORM|(uint64_t(NM_FMT_BGRA8_UNORM)<<16);
+        assert(run()==NM_EMIT_OK&&std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_MEMCPY,5))==4);
+        a[4]|=1ull<<32;reject();a[4]&=UINT32_MAX;
+        a[4]^=1ull<<16;reject();a[4]^=1ull<<16;
+        a[3]=16ull|(128ull<<32);reject();
+        w=save;
+        puts("Gen6 pre-pass UBO staging, pitched texture, 6 rejects PASS");
+    }
     // SkyLight SimpleTextureFragment: a bindless prefetch precedes the
     // textured quad. Check Gen6 packing, not the distinct A7xx bit layout.
     {
@@ -195,6 +275,10 @@ int main(){
         q.bindless=0;reject();q.bindless=1;
         q.wrmask=0;reject();q.wrmask=15;
         q.tex_bindless_id=64;reject();q.tex_bindless_id=1;
+        q.tex_bindless_id=2;reject();q.tex_bindless_id=1; // beyond the slice, inside its shared BO
+        q.samp_bindless_id=2;reject();q.samp_bindless_id=0;
+        q.tex_id=2;reject();q.tex_id=1;
+        q.samp_id=0;reject();q.samp_id=1;
         w.c[2].inline_args[0]=0;reject();w.c[2].inline_args[0]=1;
         q.cmd=7;reject();q.cmd=1;
         c.load_action=NM_LOAD_ACTION_CLEAR;
@@ -214,7 +298,7 @@ int main(){
             assert(g!=out.words.end()&&bool(g[1]&1)==srgb);
             if(f16){c.stride_bytes=Pitch;reject();c.stride_bytes=Pitch*2;}
         }
-        puts("Gen6 prefetch+reset, 5 color formats, 9 rejects PASS");
+        puts("Gen6 prefetch+reset, 5 color formats, 13 rejects PASS");
         w=save;
     }
     c.layout=NM_LAYOUT_UBWC_4;reject();c.layout=NM_LAYOUT_LINEAR;

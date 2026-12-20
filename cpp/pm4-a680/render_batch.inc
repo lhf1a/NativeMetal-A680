@@ -218,25 +218,29 @@ bool feedback(Stream &s,Frame fb,uint64_t target,uint64_t scratch){
 
 bool viewport(Stream &s,Frame fb,const NmViewportScissorPayload &v){
     if(!std::isfinite(v.origin_x)||!std::isfinite(v.origin_y)||!std::isfinite(v.width)||!std::isfinite(v.height)||
-       v.origin_x<0||v.origin_y<0||v.width<=0||v.height<=0||v.width+v.origin_x>fb.width||
-       v.height+v.origin_y>fb.height||v.znear!=0||v.zfar!=1||v.viewport_index||v.viewport_count!=1||
-       !v.scissor_w||!v.scissor_h||v.scissor_w>fb.width||v.scissor_h>fb.height||
-       v.scissor_x>fb.width-v.scissor_w||v.scissor_y>fb.height-v.scissor_h||v.flags)return false;
-    // Use viewport *and* screen scissor. Oversized full-screen primitives
-    // can otherwise escape a sub-viewport when guardband clipping is active.
-    const unsigned x0=unsigned(std::max(0.,std::ceil(double(v.origin_x)-.5)));
-    const unsigned y0=unsigned(std::max(0.,std::ceil(double(v.origin_y)-.5)));
-    const unsigned x1=unsigned(std::max(0.,std::ceil(double(v.origin_x)+v.width-.5)));
-    const unsigned y1=unsigned(std::max(0.,std::ceil(double(v.origin_y)+v.height-.5)));
-    if(x1<=x0||y1<=y0)return false;
-    s.reg(GRAS_SC_VIEWPORT_SCISSOR_TL(A6XX,0,.x=x0,.y=y0));
-    s.reg(GRAS_SC_VIEWPORT_SCISSOR_BR(A6XX,0,.x=x1-1,.y=y1-1));
+       std::abs(v.origin_x)>32768||std::abs(v.origin_y)>32768||
+       v.width<=0||v.height<=0||v.width>32768||v.height>32768||
+       v.znear!=0||v.zfar!=1||v.viewport_index||v.viewport_count!=1||v.flags)return false;
+    // Preserve the original transform. Intersection affects the raster
+    // bounds only. QuartzCore can issue an entirely clipped draw.
+    auto edge=[](double x,unsigned limit){
+        return unsigned(std::clamp(std::ceil(x-.5),0.,double(limit)));
+    };
+    const unsigned x0=edge(v.origin_x,fb.width),y0=edge(v.origin_y,fb.height);
+    const unsigned x1=edge(double(v.origin_x)+v.width,fb.width);
+    const unsigned y1=edge(double(v.origin_y)+v.height,fb.height);
+    const bool off=x1<=x0||y1<=y0;
+    s.reg(GRAS_SC_VIEWPORT_SCISSOR_TL(A6XX,0,.x=off?1u:x0,.y=off?1u:y0));
+    s.reg(GRAS_SC_VIEWPORT_SCISSOR_BR(A6XX,0,.x=off?0u:x1-1,.y=off?0u:y1-1));
     s.reg(GRAS_CL_VIEWPORT_XOFFSET(A6XX,0,.gras_cl_viewport_xoffset=v.origin_x+v.width*.5f));
     s.reg(GRAS_CL_VIEWPORT_XSCALE(A6XX,0,.gras_cl_viewport_xscale=v.width*.5f));
     s.reg(GRAS_CL_VIEWPORT_YOFFSET(A6XX,0,.gras_cl_viewport_yoffset=v.origin_y+v.height*.5f));
     s.reg(GRAS_CL_VIEWPORT_YSCALE(A6XX,0,.gras_cl_viewport_yscale=-v.height*.5f));
-    s.reg(GRAS_SC_SCREEN_SCISSOR_TL(A6XX,0,.x=v.scissor_x,.y=v.scissor_y));
-    s.reg(GRAS_SC_SCREEN_SCISSOR_BR(A6XX,0,.x=v.scissor_x+v.scissor_w-1,.y=v.scissor_y+v.scissor_h-1));
+    const bool empty=off||!v.scissor_w||!v.scissor_h||v.scissor_x>=fb.width||v.scissor_y>=fb.height;
+    const unsigned sx=unsigned(std::min<uint64_t>(fb.width,uint64_t(v.scissor_x)+v.scissor_w));
+    const unsigned sy=unsigned(std::min<uint64_t>(fb.height,uint64_t(v.scissor_y)+v.scissor_h));
+    s.reg(GRAS_SC_SCREEN_SCISSOR_TL(A6XX,0,.x=empty?1u:v.scissor_x,.y=empty?1u:v.scissor_y));
+    s.reg(GRAS_SC_SCREEN_SCISSOR_BR(A6XX,0,.x=empty?0u:sx-1,.y=empty?0u:sy-1));
     return s.good;
 }
 } // namespace
@@ -286,17 +290,17 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
     Stream s{storage.data(),cap};
     Frame fb{};Depth depth{};NmVertexInputPayload vertex{};
     Pipeline p{};
-    uint64_t rt=0,vs=0,fs=0,table[2]={};
+    uint64_t rt=0,vs=0,fs=0,table[2]={},tableBytes[2]={};
     uint32_t draws=0,passes=0,copies=0,clears=0,blends=0,tex=0;
     bool active=false,dirty=false,haveViewport=false;
     NmViewportScissorPayload view{};
     struct Constant { unsigned stage,off,n; const uint8_t *data; uint32_t size; uint64_t va; };
     std::vector<Constant> constants;
-    struct Uniform { uint64_t va; uint32_t units; };
+    struct Uniform { uint64_t va; uint32_t units; bool set; };
     Uniform ubos[2][16]{};
     auto emit_ubos=[&](){
         for(unsigned st=0;st<2;st++)for(unsigned slot=0;slot<16;slot++){
-            const auto &u=ubos[st][slot];if(!u.units)continue;
+            const auto &u=ubos[st][slot];if(!u.set)continue;
             const auto state=CP_LOAD_STATE6_0(.dst_off=slot,.state_type=ST6_UBO,
                 .state_src=SS6_DIRECT,.state_block=st?SB6_FS_SHADER:SB6_VS_SHADER,.num_unit=1);
             s.cmd(st?CP_LOAD_STATE6_FRAG:CP_LOAD_STATE6_GEOM,
@@ -322,7 +326,7 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         return s.good;
     };
     auto copy=[&](uint64_t src,uint64_t dst,uint32_t width,uint32_t height,uint32_t sp,uint32_t dp){
-        if(!width||!height||height>MaxPixels||width>65536||width%4||sp<width||dp<width||sp%4||dp%4)return false;
+        if(!width||!height||height>MaxPixels||(width>65536 && (height!=1||width>(64u<<20)))||width%4||sp<width||dp<width||sp%4||dp%4)return false;
         const uint64_t sn=uint64_t(height-1)*sp+width,dn=uint64_t(height-1)*dp+width;
         if(!resource(src,sn,4)||!resource(dst,dn,4,true)||(src<dst+dn && dst<src+sn))return false;
         s.cmd(CP_WAIT_FOR_IDLE,{});s.cmd(CP_WAIT_MEM_WRITES,{});s.cmd(CP_WAIT_FOR_ME,{});
@@ -355,6 +359,30 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         if(cmd.opcode==NM_CMD_BARRIER){
             if(dirty){depth.flush(s,done);flush_color(s,done);dirty=false;}
             invalidate(s);continue;
+        }
+        if(!active && cmd.opcode==NM_CMD_BLIT_COPY_BUFFER){
+            if(cmd.payload_bytes||!a[2]||a[2]>(64u<<20)||a[3]>=h.resource_count||a[4]>=h.resource_count)
+                return deny("buffer copy arguments");
+            // Staging before a pass must be confined to the two advertised
+            // resources, even where several tables occupy the same BO.
+            for(unsigned side=0;side<2;++side){
+                NmResourceDescriptor d{};
+                std::memcpy(&d,bytes+h.resources_offset+a[3+side]*sizeof(d),sizeof(d));
+                if(d.layout!=NM_LAYOUT_LINEAR||!(d.visibility.gpu_access_mask&(1u<<side))||
+                   a[side]<d.gpu_addr.va||a[2]>d.gpu_addr.size_bytes||
+                   a[side]-d.gpu_addr.va>d.gpu_addr.size_bytes-a[2])return deny("buffer copy resource");
+            }
+            if(!copy(a[0],a[1],lo(a[2]),1,lo(a[2]),lo(a[2])))return deny("buffer copy");
+            continue;
+        }
+        if(!active && cmd.opcode==NM_CMD_BLIT_COPY_TEXTURE){
+            // Whole-origin, same-format, linear only. Never interpret
+            // region or compressed metadata as a zero-origin transfer.
+            auto fmt=uint16_t(a[4]);
+            if(cmd.payload_bytes||hi(a[4])||uint16_t(a[4]>>16)!=fmt||!color_format(fmt)||
+               lo(a[2])>MaxPixels||!copy(a[0],a[1],lo(a[2])*render_format(fmt).bytes,
+                                        hi(a[2]),lo(a[3]),hi(a[3])))return deny("texture copy");
+            continue;
         }
         if(!active && (cmd.opcode==NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE ||
                        cmd.opcode==NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER)){
@@ -416,7 +444,7 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                     ++clears;
                 }
             }
-            vertex={};rt=c.va;active=true;vs=fs=table[0]=table[1]=0;
+            vertex={};rt=c.va;active=true;vs=fs=table[0]=table[1]=tableBytes[0]=tableBytes[1]=0;
             p={};constants.clear();std::memset(ubos,0,sizeof(ubos));haveViewport=false;dirty=false;
             if(c.load_action==NM_LOAD_ACTION_CLEAR){
                 if(!clear_color(s,fb,rt,done,c.clear_value))return deny("clear");
@@ -450,6 +478,11 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                     return deny("missing PSIZE location");
                 if(e.clip_mask||e.ext2_flags&(NM_EXT2_FLAG_RASTER_DISCARD|NM_EXT2_FLAG_ALPHA_TO_ONE|
                    NM_EXT2_FLAG_ALPHA_TO_COVERAGE|NM_EXT2_FLAG_LOGIC_OP_ENABLE))return deny("extended raster state");
+                if(e.vs_driver_param_dwords){
+                    if(e.vs_driver_param_dwords>4 || e.vs_driver_param_offset_vec4>=rp.vs_constlen_vec4s)
+                        return deny("VS draw params");
+                    p.dpOffset=e.vs_driver_param_offset_vec4;p.dpWords=e.vs_driver_param_dwords;
+                }
                 p.vsScratch={e.vs_pvtmem_va,e.vs_pvtmem_size_per_item,e.vs_pvtmem_total_size,
                              bool(e.ext2_flags&NM_EXT2_FLAG_VS_PVT_PER_WAVE)};
                 p.psScratch={e.fs_pvtmem_va,e.fs_pvtmem_size_per_item,e.fs_pvtmem_total_size,
@@ -475,13 +508,17 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         }
         case NM_CMD_SET_GRAPHICS_BINDLESS:{
             if(a[0]>1 || !resource(a[1],std::max<uint64_t>(a[2],a[0]?64:128),64))return deny("descriptor allocation");
-            table[a[0]]=a[1];break;
+            table[a[0]]=a[1];tableBytes[a[0]]=a[2];break;
         }
         case NM_CMD_SET_SHADER_UBO:{
-            if((a[0]!=0&&a[0]!=4)||a[1]>=16||!a[3]||a[3]>32767ull*16)return deny("UBO binding");
+            if((a[0]!=0&&a[0]!=4)||a[1]>=16||a[3]>32767ull*16||bool(a[2])!=bool(a[3]))
+                return deny("UBO binding");
+            // The planner encodes a deliberate unbind as {0,0}. Emit both
+            // zero descriptor words; skipping the operation leaks prior data.
+            if(!a[3]){ubos[a[0]==4][a[1]]={0,0,true};break;}
             auto units=uint32_t((a[3]+15)/16);
             if(!resource(a[2],units*16,16))return deny("UBO range");
-            ubos[a[0]==4][a[1]]={a[2],units};
+            ubos[a[0]==4][a[1]]={a[2],units,true};
             break;
         }
         case NM_CMD_SET_GRAPHICS_CONSTANTS:{
@@ -553,7 +590,9 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             for(unsigned i=0;i<p.prefetch.count;++i){
                 const auto &c=p.prefetch.cmds[i];
                 const unsigned maxSlot=std::max(c.tex_bindless_id,c.samp_bindless_id);
-                if(!resource(table[1],64ull*(1u+maxSlot),64))return deny("prefetch table");
+                const uint64_t need=64ull*(1u+maxSlot);
+                if(c.tex_id!=1||c.samp_id!=1||need>tableBytes[1]||
+                   !resource(table[1],need,64))return deny("prefetch table");
             }
             program(s,p,vs,fs,table[0]);
             if(log)std::fprintf(stderr,"Gen6 draw=%u vfd=%u psize=%u stride=%u indexed=%d\n",
@@ -563,6 +602,12 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             if(p.fetch && !feedback(s,fb,rt,done))return deny("feedback descriptor");
             emit_ubos();
             if(!emit_constants())return deny("constant upload");
+            if(p.dpWords){
+                // IR3_DP_VS is shader-visible, separate from the VFD offsets.
+                auto state=CP_LOAD_STATE6_0(.dst_off=p.dpOffset,.state_type=ST6_CONSTANTS,
+                     .state_src=SS6_DIRECT,.state_block=SB6_VS_SHADER,.num_unit=1);
+                s.cmd(CP_LOAD_STATE6_GEOM,{lo(state.value),0,0,0,first,baseInstance,0});
+            }
             if(first)s.reg(A6XX_VFD_INDEX_OFFSET(first));
             s.cmd(CP_WAIT_FOR_ME,{});
             if(baseInstance)s.reg(A6XX_VFD_INSTANCE_START_OFFSET(.dword=baseInstance));

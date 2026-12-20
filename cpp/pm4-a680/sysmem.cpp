@@ -42,6 +42,7 @@ struct Pipeline {
     bool wide=true,half=false,pixlod=false,quad=false;
     uint64_t fragment_table=0;
     uint32_t instance_id=Invalid;
+    uint32_t dpOffset=0,dpWords=0;
     uint32_t mask=15;
     bool blend=false,fetch=false,lateZ=false,eoq=false;
     NmFsPrefetchPayload prefetch{};
@@ -132,7 +133,7 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     s.reg(SP_VS_CONST_CONFIG(A6XX,.constlen=p.vs_const,.enabled=true));
     s.reg(SP_HS_CONST_CONFIG(A6XX));s.reg(SP_DS_CONST_CONFIG(A6XX));s.reg(SP_GS_CONST_CONFIG(A6XX));
     s.reg(SP_PS_CONST_CONFIG(A6XX,.constlen=p.ps_const,.enabled=true));
-    s.reg(A6XX_SP_VS_CONFIG(.bindless_tex=true,.enabled=true));
+    s.reg(A6XX_SP_VS_CONFIG(.bindless_tex=true,.bindless_ubo=descriptors!=0,.enabled=true));
     s.reg(A6XX_SP_HS_CONFIG());s.reg(A6XX_SP_DS_CONFIG());s.reg(A6XX_SP_GS_CONFIG());
     s.reg(A6XX_SP_PS_CONFIG(.bindless_tex=p.fragment_table!=0,
                                .bindless_samp=p.fragment_table!=0,
@@ -205,6 +206,7 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
         s.reg(VPC_VARYING_INTERP_MODE_MODE(A6XX,i,l.vpc_interp_mode[i]));
         s.reg(VPC_VARYING_REPLACE_MODE_MODE(A6XX,i,l.vpc_ps_repl_mode[i]));
     }
+    s.reg(SP_LB_PARAM_LIMIT(A6XX,.primallocthreshold=7u));
     s.reg(SP_REG_PROG_ID_0(A6XX,.faceregid=Invalid,.sampleid=Invalid,.samplemask=Invalid,.centerrhw=p.ij[3]));
     s.reg(SP_REG_PROG_ID_1(A6XX,.ij_persp_pixel=p.ij[0],.ij_linear_pixel=p.ij[4],
                           .ij_persp_centroid=p.ij[2],.ij_linear_centroid=p.ij[5]));
@@ -213,19 +215,21 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     s.reg(SP_REG_PROG_ID_3(A6XX,.linelengthregid=Invalid,.foveationqualityregid=Invalid));
     s.reg(SP_PS_WAVE_CNTL(A6XX,.threadsize=wave,.varyings=vary));
     const bool needW = p.coord_mask || p.ij[3]!=Invalid;
-    s.reg(GRAS_CL_INTERP_CNTL(A6XX,.ij_persp_pixel=p.ij[0]!=Invalid,.ij_persp_centroid=p.ij[2]!=Invalid,
-        .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[5]!=Invalid,
+    s.reg(GRAS_CL_INTERP_CNTL(A6XX,.ij_persp_pixel=p.ij[0]!=Invalid,.ij_persp_centroid=p.ij[2]!=Invalid,.ij_persp_sample=p.ij[1]!=Invalid,
+        .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[5]!=Invalid,.ij_linear_sample=p.ij[6]!=Invalid,
         .coord_mask=p.coord_mask,.centerrhw=p.ij[3]!=Invalid));
-    s.reg(A6XX_RB_INTERP_CNTL(.ij_persp_pixel=p.ij[0]!=Invalid,.ij_persp_centroid=p.ij[2]!=Invalid,
-        .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[5]!=Invalid,
+    s.reg(A6XX_RB_INTERP_CNTL(.ij_persp_pixel=p.ij[0]!=Invalid,.ij_persp_centroid=p.ij[2]!=Invalid,.ij_persp_sample=p.ij[1]!=Invalid,
+        .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[5]!=Invalid,.ij_linear_sample=p.ij[6]!=Invalid,
         .coord_mask=p.coord_mask,.interp_en=vary));
-    s.reg(A6XX_RB_PS_INPUT_CNTL());s.reg(A6XX_RB_PS_SAMPLEFREQ_CNTL());
+    s.reg(A6XX_RB_PS_INPUT_CNTL(.centerrhw=p.ij[3]!=Invalid));s.reg(A6XX_RB_PS_SAMPLEFREQ_CNTL());
     s.reg(GRAS_LRZ_PS_INPUT_CNTL(A6XX));s.reg(A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL());
     s.reg(A6XX_SP_PS_OUTPUT_CNTL(.depth_regid=Invalid,.sampmask_regid=Invalid,.stencilref_regid=Invalid));
     s.reg(A6XX_SP_PS_OUTPUT_REG(0,.regid=p.color_id,.half_precision=p.half));
     for(int i=1;i<8;i++)s.reg(A6XX_SP_PS_OUTPUT_REG(i,.regid=Invalid));
     s.reg(A6XX_RB_PS_OUTPUT_CNTL());s.reg(A6XX_RB_PS_MRT_CNTL(.mrt=1));s.reg(A6XX_SP_PS_MRT_CNTL(.mrt=1));
-    s.reg(A6XX_SP_PS_OUTPUT_MASK(.dword=p.mask));s.reg(A6XX_RB_PS_OUTPUT_MASK(.dword=p.mask));
+    // This mask describes the shader export, not the framebuffer write
+    // mask. In particular an RGB-only target may still blend by src alpha.
+    s.reg(A6XX_SP_PS_OUTPUT_MASK(.dword=15));s.reg(A6XX_RB_PS_OUTPUT_MASK(.dword=15));
     unsigned dirty=0;
     for(unsigned set=0;set<2;set++){
         uint64_t table=set?p.fragment_table:descriptors;

@@ -1261,7 +1261,7 @@ static inline uint32_t nm_v2_air_compile_flags(uint32_t chipId,
     if (chipId == NM_AIR_CHIP_ADRENO_680_1) {
         // Keep declared half values in their native precision on A680;
         // widening QuartzCore's entire control-flow graph overwhelms RA.
-        return NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS |
+        return NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_SINGLE_SAMPLE |
                (isFragment ? NM_AIR_FLAG_FS_DESC_SET_1 : 0u);
     }
 #endif
@@ -26506,6 +26506,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count,
                             _diagLastRpW, _diagLastRpH, _diagLastRpMrt, _diagLastRpLay);
         }
+#ifdef NM_SPX_GEN6
+        if(nm_v2_is_window_server_proc() && (subNo <= 96 || (subNo & 255u)==0)){
+            os_log(OS_LOG_DEFAULT,"SPX native submit #%llu status=%d fence=%llu draws=%u dispatches=%u target=%ux%u layout=%u",
+                   (unsigned long long)subNo,commitRc,(unsigned long long)submittedFence,
+                   _diagDrawCount,_diagDispatchCount,_diagLastRpW,_diagLastRpH,_diagLastRpLay);
+        }
+#endif
         if ((sSyncSubmit || sSlowSubmitMs > 0.0) &&
             commitRc == NM_V2_OK && submittedFence != 0ULL) {
             const double tWait0 = nm_v2_uptime_sec();
@@ -39060,6 +39067,11 @@ static inline Class nm_v2_device_superclass(void) {
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+#ifdef NM_SPX_GEN6
+    // Do not inherit the A7xx compositor-only Apple family overrides.
+    // Gen6 SYSMEM implements neither tile shaders nor compute imageblocks.
+    if(gpuFamily==MTLGPUFamilyApple3||gpuFamily==MTLGPUFamilyApple4)return NO;
+#endif
     switch (gpuFamily) {
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:
@@ -39141,7 +39153,11 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
+#ifdef NM_SPX_GEN6
+    return sampleCount==1;
+#else
     return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
+#endif
 }
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {

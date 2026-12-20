@@ -300,3 +300,18 @@ These changes do not declare extended XR capability or desktop acceptance.
 Require measured WindowServer stability, new boot identity, live image hash,
 GPU diagnostics, and per-build application tests. The build baseline stays
 0x17b; do not label the diagnostic 0x07b boot as 0x17b.
+
+### Post-SkyLight compositor state
+
+The previous 0x07b trial reached WindowServer with scanout activity but later
+froze with a cursor. Early zero recovery counters do not diagnose the freeze.
+Gen6 now handles explicit zero UBO descriptors, empty/outside clips, draw
+parameter constants and linear staging copies. Texture prefetch indices are
+checked against the active descriptor slice, not the backing allocation.
+Use the actual SPX capabilities (one sample, no Apple3/4-specific compositor
+overrides). Match the R32 SSBO descriptor for graphics reads independently
+of half arithmetic. The bounded SPX native submit log records fence, draw
+and target counts, not addresses or frame contents.
+
+Qualification still requires the complete on-device desktop and hardware
+tests. A launcher process, a visible pointer or DPU flips alone do not pass.

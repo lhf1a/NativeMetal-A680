@@ -6305,8 +6305,15 @@ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
                                                     const void *cb_data) {
     (void)offset_is_const;
     (void)access;
-    (void)cb_data;
     const uint32_t combined = nir_combined_align(align_mul, align_offset);
+    // Gen6 has no ISAM.V byte addressing. Dereferencing an R32 table
+    // using a halfword index fetches twice the byte offset. Legalize narrow
+    // SSBO loads here, before IR3 lowers offsets: NIR extracts the requested
+    // lanes from aligned dwords. Do not change UBOs or half ALU precision.
+    if (cb_data && intrin == nir_intrinsic_load_ssbo) {
+        const unsigned n = combined >= 4u ? std::clamp<unsigned>(bytes / 4u,1u,4u) : 1u;
+        return nir_mem_access_size_align{uint8_t(n),32u,4u,nir_mem_access_shift_method_scalar};
+    }
 
     if (bit_size == 16u && combined >= 2u && (bytes & 1u) == 0u) {
         const uint8_t nc = static_cast<uint8_t>(std::max<uint32_t>(1u, std::min<uint32_t>(bytes / 2u, 4u)));
@@ -6706,12 +6713,12 @@ bool simplify_known_bits(nir_shader *nir) {
     return any_progress;
 }
 
-void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
+void lower_ssbo_sub16_and_unaligned(nir_shader *nir, bool word_loads) {
     nir_lower_mem_access_bit_sizes_options opts{};
     opts.callback = nm_ssbo_no8bit_size_align;
     opts.modes = nir_var_mem_ssbo;
     opts.may_lower_unaligned_stores_to_atomics = true;
-    opts.cb_data = nullptr;
+    opts.cb_data = word_loads ? &word_loads : nullptr;
     const bool lowered = nir_lower_mem_access_bit_sizes(nir, &opts);
     // v339: air_to_nir.cpp's load_tp_u8 ALREADY emits 16-bit load_ssbo with
     // `(boff & ~1)` and `((boff & 1) << 3)` before reaching here, so
@@ -6755,7 +6762,7 @@ void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
     }
 }
 
-bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &detail) {
+bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &detail, bool word_loads) {
     nir_foreach_function_impl (impl, nir) {
         nir_foreach_block (block, impl) {
             nir_foreach_instr (instr, block) {
@@ -6765,6 +6772,10 @@ bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &deta
                     const uint32_t bs = intr->def.bit_size;
                     const uint32_t bytes = intr->def.num_components * (bs / 8u);
                     const uint32_t al = nir_intrinsic_align(intr);
+                    if (word_loads && (bs < 32u || (bytes & 3u) != 0u || al < 4u)) {
+                        detail = "Gen6 read does not match R32 descriptor width";
+                        return true;
+                    }
                     if (bs < 16u || (bytes & 1u) != 0u || al < 2u) {
                         detail = "internal compiler error: illegal sub-16-bit or align-1 load_ssbo survived lowering (bs=" +
                                  std::to_string(bs) + ", bytes=" + std::to_string(bytes) +
@@ -11283,7 +11294,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             nir_opt_dce(s);
         }
         opt_sink_loop_sfu_into_if(s);
-        lower_ssbo_sub16_and_unaligned(s);
+        lower_ssbo_sub16_and_unaligned(s, compiler->gen==6 && s->info.stage!=MESA_SHADER_COMPUTE);
         mark_nonuniform_bindless_accesses(s);
         if (!legacy_v34_mode() && compiler->gen < 8u) {
             widen_fp16_div_for_ftz(s);
@@ -11391,7 +11402,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // ir3_shader_from_nir / ir3_mem_access_size_align (which would emit ldib/stib.b.typed.1d.u16
     // expecting a dedicated FMT6_8_UINT descriptor that NativeMetal does not pack).
     std::string ssbo_err;
-    if (has_illegal_8bit_or_unaligned_ssbo(nir, ssbo_err)) {
+    if (has_illegal_8bit_or_unaligned_ssbo(nir, ssbo_err, compiler->gen==6 && entry.stage!=AirStage::Compute)) {
         ralloc_free(nir);
         if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
         if (pre_licm_nir) ralloc_free(pre_licm_nir);
@@ -12161,7 +12172,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
             mark_nonuniform_bindless_accesses(fb_nir);
             std::string fb_ssbo_err;
-            if (!has_illegal_8bit_or_unaligned_ssbo(fb_nir, fb_ssbo_err)) {
+            if (!has_illegal_8bit_or_unaligned_ssbo(fb_nir, fb_ssbo_err, compiler->gen==6 && entry.stage!=AirStage::Compute)) {
                 nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
