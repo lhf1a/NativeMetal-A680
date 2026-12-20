@@ -44,40 +44,110 @@ bool vertex_input(Stream &s,const NmVertexInputPayload &v,const Check &resource)
 // the IB. Keep the command/resource limits and check every emitted word.
 constexpr uint32_t MaxCommands=4096;
 constexpr uint32_t MaxPixels=4096;
+constexpr uint32_t copy_bytes_per_texel(uint32_t f){
+    switch(f){
+    case NM_FMT_A8_UNORM:
+    case NM_FMT_R8_UNORM:case NM_FMT_R8_UNORM_SRGB:case NM_FMT_R8_SNORM:
+    case NM_FMT_R8_UINT:case NM_FMT_R8_SINT:
+        return 1;
+    case NM_FMT_R16_UNORM:case NM_FMT_R16_SNORM:case NM_FMT_R16_UINT:
+    case NM_FMT_R16_SINT:case NM_FMT_R16_FLOAT:
+    case NM_FMT_RG8_UNORM:case NM_FMT_RG8_UNORM_SRGB:case NM_FMT_RG8_SNORM:
+    case NM_FMT_RG8_UINT:case NM_FMT_RG8_SINT:
+    case NM_FMT_B5G6R5_UNORM:case NM_FMT_A1BGR5_UNORM:case NM_FMT_ABGR4_UNORM:case NM_FMT_BGR5A1_UNORM:
+        return 2;
+    case NM_FMT_R32_UINT:case NM_FMT_R32_SINT:case NM_FMT_R32_FLOAT:
+    case NM_FMT_RG16_UNORM:case NM_FMT_RG16_SNORM:case NM_FMT_RG16_UINT:
+    case NM_FMT_RG16_SINT:case NM_FMT_RG16_FLOAT:
+    case NM_FMT_RGBA8_UNORM:case NM_FMT_RGBA8_UNORM_SRGB:case NM_FMT_RGBA8_SNORM:
+    case NM_FMT_RGBA8_UINT:case NM_FMT_RGBA8_SINT:
+    case NM_FMT_BGRA8_UNORM:case NM_FMT_BGRA8_UNORM_SRGB:
+    case NM_FMT_RGB10A2_UNORM:case NM_FMT_RGB10A2_UINT:
+    case NM_FMT_RG11B10_FLOAT:case NM_FMT_RGB9E5_FLOAT:case NM_FMT_BGR10A2_UNORM:
+        return 4;
+    case NM_FMT_RG32_UINT:case NM_FMT_RG32_SINT:case NM_FMT_RG32_FLOAT:
+    case NM_FMT_RGBA16_UNORM:case NM_FMT_RGBA16_SNORM:case NM_FMT_RGBA16_UINT:
+    case NM_FMT_RGBA16_SINT:case NM_FMT_RGBA16_FLOAT:
+        return 8;
+    case NM_FMT_RGBA32_UINT:case NM_FMT_RGBA32_SINT:case NM_FMT_RGBA32_FLOAT:
+        return 16;
+    default:
+        return 0;
+    }
+}
 bool color_format(uint32_t fmt) {return render_format(fmt).bytes!=0;}
-bool set_blend(Pipeline &p,const NmRenderPipelinePayload &rp) {
-    if(rp.color_write_mask>15 || rp.blend_enable>1)return false;
-    p.mask=rp.color_write_mask;
-    p.blend=rp.blend_enable!=0;
-    if(!p.blend)return true;
+bool set_blend(Pipeline::Mrt &m,uint32_t write_mask,uint32_t blend_enable,
+               uint32_t src_rgb,uint32_t dst_rgb,uint32_t rgb_op,
+               uint32_t src_a,uint32_t dst_a,uint32_t a_op) {
+    if(write_mask>15 || blend_enable>1)return false;
+    m.mask=write_mask;
+    m.blend=blend_enable!=0;
+    if(!m.blend)return true;
     constexpr adreno_rb_blend_factor factors[]={FACTOR_ZERO,FACTOR_ONE,FACTOR_SRC_COLOR,
         FACTOR_ONE_MINUS_SRC_COLOR,FACTOR_SRC_ALPHA,FACTOR_ONE_MINUS_SRC_ALPHA,FACTOR_DST_COLOR,
         FACTOR_ONE_MINUS_DST_COLOR,FACTOR_DST_ALPHA,FACTOR_ONE_MINUS_DST_ALPHA};
     constexpr a3xx_rb_blend_opcode ops[]={BLEND_DST_PLUS_SRC,BLEND_SRC_MINUS_DST,BLEND_DST_MINUS_SRC,
                                         BLEND_MIN_DST_SRC,BLEND_MAX_DST_SRC};
-    if(std::max({rp.src_rgb_factor,rp.dst_rgb_factor,rp.src_alpha_factor,rp.dst_alpha_factor})>=std::size(factors)
-       || std::max(rp.rgb_blend_op,rp.alpha_blend_op)>=std::size(ops))return false;
-    p.src_rgb=factors[rp.src_rgb_factor];p.dst_rgb=factors[rp.dst_rgb_factor];
-    p.src_a=factors[rp.src_alpha_factor];p.dst_a=factors[rp.dst_alpha_factor];
-    p.rgb_op=ops[rp.rgb_blend_op];p.a_op=ops[rp.alpha_blend_op];
+    if(std::max({src_rgb,dst_rgb,src_a,dst_a})>=std::size(factors)
+       || std::max(rgb_op,a_op)>=std::size(ops))return false;
+    m.src_rgb=factors[src_rgb];m.dst_rgb=factors[dst_rgb];
+    m.src_a=factors[src_a];m.dst_a=factors[dst_a];
+    m.rgb_op=ops[rgb_op];m.a_op=ops[a_op];
     return true;
 }
 
 bool set_pipeline(Pipeline &p,const NmRenderPipelinePayload &rp,
-                  const NmRenderPipelineLinkageExtPayload &linkage) {
-    if(rp.sample_count!=1||rp.fill_mode||rp.cull_mode||(rp.fs_flags&0xfe01u)||(rp.vs_flags&1u)||
+                  const NmRenderPipelineMrtExtPayload &mrtExt,
+                  const NmRenderPipelineLinkageExtPayload &linkage,
+                  const Frame &fb) {
+    if(rp.sample_count!=1||rp.fill_mode||rp.cull_mode||(rp.fs_flags&0xf001u)||(rp.vs_flags&1u)||
        !rp.vs_instrlen||!rp.fs_instrlen||rp.vs_instrlen>spx680::MaxBlocks||rp.fs_instrlen>spx680::MaxBlocks||
        rp.vs_full_regs>63||rp.fs_full_regs>63||rp.vs_half_regs||rp.fs_half_regs||
        rp.vs_branchstack>63||rp.fs_branchstack>63||!rp.vpc_stride||rp.vpc_stride>128||
        rp.pos_loc+uint64_t(4)>rp.vpc_stride||rp.num_nonpos_var>124||!rp.vs_out_count||
        rp.vs_out_count>32||rp.vfd_vertex_regid>Invalid||rp.vfd_instance_regid>Invalid||
-       rp.ps_output_regid>=Invalid||rp.vs_constlen_vec4s>spx680::MaxConst||rp.fs_constlen_vec4s>spx680::MaxConst||
+       rp.ps_output_regid>Invalid||rp.vs_constlen_vec4s>spx680::MaxConst||rp.fs_constlen_vec4s>spx680::MaxConst||
        linkage.fs_fragcoord_compmask>15||linkage.fs_coord_xy_regid>Invalid||
-       linkage.fs_coord_zw_regid>Invalid||linkage.flags&(NM_LINK_FLAG_SAMPLE_SHADING|
-       NM_LINK_FLAG_DUAL_SRC_BLEND|NM_LINK_FLAG_FRAG_FACE))return false;
+       linkage.fs_coord_zw_regid>Invalid||(linkage.flags&(NM_LINK_FLAG_SAMPLE_SHADING|
+       NM_LINK_FLAG_DUAL_SRC_BLEND)))return false;
+    if((linkage.flags&NM_LINK_FLAG_FRAG_FACE) && linkage.fs_face_regid>=Invalid)return false;
     if(rp.psize_loc!=255u&&(rp.psize_loc>=rp.vpc_stride ||
        (rp.psize_loc>=rp.pos_loc&&rp.psize_loc<rp.pos_loc+4u)))return false;
-    if(!set_blend(p,rp))return false;
+    if(mrtExt.mrt_count==0){
+        if(fb.color_count!=1||!fb.colors[0].va||rp.mrt0_format!=fb.colors[0].format)return false;
+        p.mrt_count=1;
+        p.mrts[0]={};
+        if(!set_blend(p.mrts[0],rp.color_write_mask,rp.blend_enable,rp.src_rgb_factor,rp.dst_rgb_factor,
+                      rp.rgb_blend_op,rp.src_alpha_factor,rp.dst_alpha_factor,rp.alpha_blend_op))return false;
+        p.mrts[0].regid=rp.ps_output_regid;
+        p.mrts[0].half=(rp.fs_flags&4)!=0;
+    }else{
+        if(mrtExt.mrt_count>4||mrtExt.fs_depth_regid!=Invalid||mrtExt.fs_smask_regid!=Invalid||mrtExt.flags)
+            return false;
+        p.mrt_count=fb.color_count;
+        for(unsigned i=0;i<4;++i){
+            const bool activeColor=i<fb.color_count && fb.colors[i].va!=0;
+            if(activeColor){
+                if(i>=mrtExt.mrt_count)return false;
+                const auto &ms=mrtExt.mrts[i];
+                if(ms.pixel_format!=fb.colors[i].format||ms.ps_output_regid>Invalid||ms.ps_output_half>1)
+                    return false;
+                p.mrts[i]={};
+                if(!set_blend(p.mrts[i],ms.color_write_mask,ms.blend_enable,ms.src_rgb_factor,ms.dst_rgb_factor,
+                              ms.rgb_blend_op,ms.src_alpha_factor,ms.dst_alpha_factor,ms.alpha_blend_op))return false;
+                p.mrts[i].regid=ms.ps_output_regid;
+                p.mrts[i].half=ms.ps_output_half!=0;
+            }else{
+                if(i<mrtExt.mrt_count && mrtExt.mrts[i].pixel_format!=NM_FMT_NONE)return false;
+                p.mrts[i]={};p.mrts[i].regid=Invalid;p.mrts[i].mask=0;p.mrts[i].blend=false;
+            }
+        }
+    }
+    p.fetch_mask=uint8_t((rp.fs_flags>>8u)&0xffu);
+    if(p.fetch_mask&~0xfu)return false;
+    for(unsigned i=0;i<4;++i){
+        if((p.fetch_mask&(1u<<i)) && (i>=fb.color_count || !fb.colors[i].va))return false;
+    }
     p.vs_blocks=rp.vs_instrlen;p.ps_blocks=rp.fs_instrlen;
     p.vs_full=rp.vs_full_regs;p.ps_full=rp.fs_full_regs;
     p.ps_branch=rp.fs_branchstack;p.vs_branch=rp.vs_branchstack;
@@ -86,8 +156,8 @@ bool set_pipeline(Pipeline &p,const NmRenderPipelinePayload &rp,
     p.lateZ=linkage.flags&(NM_LINK_FLAG_FS_HAS_KILL|NM_LINK_FLAG_FORCE_LATE_Z);
     p.eoq=linkage.flags&NM_LINK_FLAG_PREFETCH_END_OF_QUAD;
     p.vertex_id=rp.vfd_vertex_regid;p.instance_id=rp.vfd_instance_regid;
-    p.color_id=rp.ps_output_regid;p.half=(rp.fs_flags&4)!=0;p.wide=(rp.fs_flags&2)!=0;
-    p.fetch=(rp.fs_flags&0x100u)!=0;
+    p.wide=(rp.fs_flags&2)!=0;
+    p.face_regid=(linkage.flags&NM_LINK_FLAG_FRAG_FACE)?linkage.fs_face_regid:Invalid;
     p.pixlod=(linkage.flags&NM_LINK_FLAG_NEED_PIXLOD)!=0;
     p.quad=(linkage.flags&NM_LINK_FLAG_NEED_FULL_QUAD)!=0;
     p.coord_mask=linkage.fs_fragcoord_compmask;
@@ -295,25 +365,34 @@ struct Depth {
     }
 };
 
-bool feedback(Stream &s,Frame fb,uint64_t target,uint64_t scratch){
-    // Native linear MRT0 as a non-bindless texture. The queue owns one
-    // page; [0,4) holds the CCU event and [64,128) this descriptor.
-    NmA740TextureDescParams desc{};
-    desc.gpu_va=target; desc.width=fb.width;desc.height=fb.height;
-    desc.depth_or_layers=1;desc.stride_bytes=fb.pitch;desc.mip_levels=1;desc.sample_count=1;
-    desc.layout=NM_LAYOUT_LINEAR;desc.pixel_format=fb.format;desc.tex_type=NM_A740_TEX_2D;
-    uint32_t d[16]{};
-    if(nm_a740_pack_texture_descriptor(&desc,d)!=NM_EMIT_OK)return false;
+bool feedback(Stream &s,const Frame &fb,uint8_t fetch_mask,uint64_t scratch){
+    // Native linear MRT0..3 as non-bindless textures. The queue owns one
+    // page; [0,4) holds the CCU event and [64,320) up to 4 descriptors.
+    uint32_t num_tex=0;
+    for(unsigned i=0;i<4;++i)if(fetch_mask&(1u<<i))num_tex=i+1u;
+    if(!num_tex)return false;
+    uint32_t words[4*16]{};
+    for(unsigned i=0;i<num_tex;++i){
+        if(!(fetch_mask&(1u<<i)))continue;
+        if(i>=fb.color_count||!fb.colors[i].va)return false;
+        const auto &ct=fb.colors[i];
+        NmA740TextureDescParams desc{};
+        desc.gpu_va=ct.va; desc.width=fb.width;desc.height=fb.height;
+        desc.depth_or_layers=1;desc.stride_bytes=ct.pitch;desc.mip_levels=1;desc.sample_count=1;
+        desc.layout=NM_LAYOUT_LINEAR;desc.pixel_format=ct.format;desc.tex_type=NM_A740_TEX_2D;
+        if(nm_a740_pack_texture_descriptor(&desc,words+i*16)!=NM_EMIT_OK)return false;
+    }
     const auto va=scratch+64;
+    const uint32_t count=num_tex*16u;
     s.cmd(CP_WAIT_FOR_IDLE,{});
-    s.word(pm4_pkt7_hdr(CP_MEM_WRITE,18));s.word(lo(va));s.word(hi(va));
-    for(auto value:d)s.word(value);
+    s.word(pm4_pkt7_hdr(CP_MEM_WRITE,2+count));s.word(lo(va));s.word(hi(va));
+    for(uint32_t k=0;k<count;++k)s.word(words[k]);
     s.cmd(CP_WAIT_MEM_WRITES,{});s.cmd(CP_WAIT_FOR_ME,{});
     const auto load=CP_LOAD_STATE6_0(.state_type=ST6_CONSTANTS,.state_src=SS6_INDIRECT,
-        .state_block=SB6_FS_TEX,.num_unit=1);
+        .state_block=SB6_FS_TEX,.num_unit=num_tex);
     s.cmd(CP_LOAD_STATE6_FRAG,{lo(load.value),lo(va),hi(va)});
     s.address(REG_A6XX_SP_PS_TEXMEMOBJ_BASE,va);
-    s.reg(A6XX_SP_PS_TSIZE(.sp_ps_tsize=1));
+    s.reg(A6XX_SP_PS_TSIZE(.sp_ps_tsize=num_tex));
     return s.good;
 }
 
@@ -679,28 +758,39 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             // Whole-origin, same-format, linear only. Never interpret
             // region or compressed metadata as a zero-origin transfer.
             auto fmt=uint16_t(a[4]);
-            if(cmd.payload_bytes||hi(a[4])||uint16_t(a[4]>>16)!=fmt||!color_format(fmt)||
-               lo(a[2])>MaxPixels||!copy(a[0],a[1],lo(a[2])*render_format(fmt).bytes,
+            const uint32_t bpp=copy_bytes_per_texel(fmt);
+            if(cmd.payload_bytes||hi(a[4])||uint16_t(a[4]>>16)!=fmt||!bpp||
+               lo(a[2])>MaxPixels||!copy(a[0],a[1],lo(a[2])*bpp,
                                         hi(a[2]),lo(a[3]),hi(a[3])))return deny("texture copy");
             continue;
         }
         if(!active && (cmd.opcode==NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE ||
                        cmd.opcode==NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER)){
             NmBufferTextureCopyPayload c{};
-            if(!get(c)||!color_format(c.pixel_format)||c.tex_layout!=NM_LAYOUT_LINEAR||
-               !c.tex_width||c.tex_width>MaxPixels||!c.tex_height||c.tex_height>MaxPixels||
-               uint64_t(c.origin_x)+c.copy_width>c.tex_width||uint64_t(c.origin_y)+c.copy_height>c.tex_height||
-               c.tex_bytes_per_row<c.tex_width*render_format(c.pixel_format).bytes||!c.copy_height||!c.copy_width)return deny("copy extent");
-            const uint64_t offset=uint64_t(c.origin_y)*c.tex_bytes_per_row+uint64_t(c.origin_x)*render_format(c.pixel_format).bytes;
-            const uint64_t size=uint64_t(c.copy_height-1)*c.tex_bytes_per_row+c.copy_width*render_format(c.pixel_format).bytes;
+            if(!get(c))return deny("copy payload");
+            format=c.pixel_format;layout=c.tex_layout;cw=c.tex_width;ch=c.tex_height;
+            st=c.tex_bytes_per_row;mode=c.copy_width;cc=c.copy_height;sc=c.buf_bytes_per_row;
+            const uint32_t bpp=copy_bytes_per_texel(c.pixel_format);
+            if(!bpp)return deny("copy format");
+            if(c.tex_layout!=NM_LAYOUT_LINEAR)return deny("copy layout");
+            if(!c.tex_width||c.tex_width>MaxPixels||!c.tex_height||c.tex_height>MaxPixels||
+               !c.copy_width||!c.copy_height||
+               uint64_t(c.origin_x)+c.copy_width>c.tex_width||
+               uint64_t(c.origin_y)+c.copy_height>c.tex_height)return deny("copy dims");
+            if(c.tex_bytes_per_row<uint64_t(c.tex_width)*bpp)return deny("copy stride");
+            const uint64_t rowBytes=uint64_t(c.copy_width)*bpp;
+            if(rowBytes>UINT32_MAX)return deny("copy size");
+            const uint64_t offset=uint64_t(c.origin_y)*c.tex_bytes_per_row+uint64_t(c.origin_x)*bpp;
+            const uint64_t size=uint64_t(c.copy_height-1)*c.tex_bytes_per_row+rowBytes;
             if(offset+size>c.tex_size_bytes || c.tex_va>UINT64_MAX-offset)return deny("copy size");
+            const uint32_t bufPitch=(c.copy_height==1 && c.buf_bytes_per_row==0)?uint32_t(rowBytes):c.buf_bytes_per_row;
             const uint64_t t=c.tex_va+offset;
             const bool read=cmd.opcode==NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
-            if(log)std::fprintf(stderr,"Gen6 copy %ux%u bufPitch=%u texPitch=%u texSize=%llu read=%d\n",
-                 c.copy_width,c.copy_height,c.buf_bytes_per_row,c.tex_bytes_per_row,
+            if(log)std::fprintf(stderr,"Gen6 copy %ux%u fmt=%u bufPitch=%u texPitch=%u texSize=%llu read=%d\n",
+                 c.copy_width,c.copy_height,c.pixel_format,bufPitch,c.tex_bytes_per_row,
                  (unsigned long long)c.tex_size_bytes,int(read));
-            if(!copy(read?t:c.buf_va,read?c.buf_va:t,c.copy_width*render_format(c.pixel_format).bytes,c.copy_height,
-                     read?c.tex_bytes_per_row:c.buf_bytes_per_row,read?c.buf_bytes_per_row:c.tex_bytes_per_row))
+            if(!copy(read?t:c.buf_va,read?c.buf_va:t,uint32_t(rowBytes),c.copy_height,
+                     read?c.tex_bytes_per_row:bufPitch,read?bufPitch:c.tex_bytes_per_row))
                 return deny("copy mapping");
             continue;
         }
@@ -715,23 +805,41 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             if(active)return deny("nested begin");
             if(!get(rp))return deny("short begin");
             ++passes;
-            const auto &c=rp.colors[0];
-            format=c.pixel_format;layout=c.layout;mode=rp.render_mode;
-            cc=rp.color_count;sc=rp.sample_count;cw=c.width;ch=c.height;st=c.stride_bytes;
-            if(log)std::fprintf(stderr,"SPX RT %ux%u pitch=%u fmt=%u layout=%u mode=%u load=%u store=%u samples=%u\n",
-                rp.render_width,rp.render_height,c.stride_bytes,c.pixel_format,c.layout,rp.render_mode,c.load_action,c.store_action,rp.sample_count);
-            const uint64_t extent=uint64_t(c.stride_bytes)*c.height;
-            if(rp.color_count!=1||rp.has_depth_stencil>1)return deny("color count");
+            format=rp.colors[0].pixel_format;layout=rp.colors[0].layout;mode=rp.render_mode;
+            cc=rp.color_count;sc=rp.sample_count;cw=rp.colors[0].width;ch=rp.colors[0].height;st=rp.colors[0].stride_bytes;
+            if(!rp.color_count||rp.color_count>4||rp.has_depth_stencil>1)return deny("color count");
             if(rp.render_mode!=NM_RENDER_MODE_SYSMEM)return deny("render mode");
             if(rp.sample_count!=1)return deny("sample count");
-            if(!color_format(c.pixel_format))return deny("color format");
-            if(c.layout!=NM_LAYOUT_LINEAR)return deny("color layout");
-            if(!rp.render_width||!rp.render_height||c.width<rp.render_width||c.height<rp.render_height||c.width>MaxPixels||c.height>MaxPixels)return deny("color dims");
-            if(c.stride_bytes<c.width*render_format(c.pixel_format).bytes||c.stride_bytes%64||c.stride_bytes>65536)return deny("color stride");
-            if(extent>c.size_bytes)return deny("color extent");
-            if(c.load_action>NM_LOAD_ACTION_CLEAR||c.store_action>NM_STORE_ACTION_STORE)return deny("color actions");
-            if(!resource(c.va,extent,64,true))return deny("color lease");
-            fb={rp.render_width,rp.render_height,c.stride_bytes,c.pixel_format};
+            if(!rp.render_width||!rp.render_height||rp.render_width>MaxPixels||rp.render_height>MaxPixels)return deny("color dims");
+            fb={};fb.width=rp.render_width;fb.height=rp.render_height;fb.color_count=rp.color_count;
+            uint64_t cext[4]{};
+            unsigned activeColors=0;
+            uint64_t firstActiveVa=0;
+            for(unsigned m=0;m<rp.color_count;++m){
+                const auto &c=rp.colors[m];
+                if(c.pixel_format==NM_FMT_NONE && c.va==0)continue;
+                format=c.pixel_format;layout=c.layout;cw=c.width;ch=c.height;st=c.stride_bytes;
+                if(log)std::fprintf(stderr,"SPX RT[%u] %ux%u pitch=%u fmt=%u layout=%u mode=%u load=%u store=%u samples=%u\n",
+                    m,rp.render_width,rp.render_height,c.stride_bytes,c.pixel_format,c.layout,rp.render_mode,c.load_action,c.store_action,rp.sample_count);
+                if(!color_format(c.pixel_format))return deny("color format");
+                if(c.layout!=NM_LAYOUT_LINEAR)return deny("color layout");
+                if(c.width<rp.render_width||c.height<rp.render_height||c.width>MaxPixels||c.height>MaxPixels)return deny("color dims");
+                if(c.stride_bytes<c.width*render_format(c.pixel_format).bytes||c.stride_bytes%64||c.stride_bytes>65536)return deny("color stride");
+                const uint64_t extent=uint64_t(c.stride_bytes)*c.height;
+                if(extent>c.size_bytes)return deny("color extent");
+                if(c.load_action>NM_LOAD_ACTION_CLEAR||c.store_action>NM_STORE_ACTION_STORE)return deny("color actions");
+                if(!resource(c.va,extent,64,true))return deny("color lease");
+                for(unsigned prev=0;prev<m;++prev){
+                    if(fb.colors[prev].va && c.va<fb.colors[prev].va+cext[prev] && fb.colors[prev].va<c.va+extent)
+                        return deny("color overlap");
+                }
+                fb.colors[m]={c.va,c.stride_bytes,c.pixel_format};
+                cext[m]=extent;
+                if(!activeColors)firstActiveVa=c.va;
+                ++activeColors;
+            }
+            if(!activeColors)return deny("color count");
+            fb.pitch=fb.colors[0].pitch;fb.format=fb.colors[0].format;
             depth={};vertex={};
             if(rp.has_depth_stencil && rp.depth_stencil.pixel_format==NM_FMT_STENCIL8){
                 const auto &z=rp.depth_stencil;
@@ -750,8 +858,11 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                 const uint32_t layer=z.stride_bytes*((z.height+31u)&~31u);
                 if((z.array_pitch_bytes && z.array_pitch_bytes!=layer)||layer>z.size_bytes||
                    !resource(z.va,layer,4096,true,NM_LAYOUT_TILED_6_3)||
-                   !resource(z.va,layer,4096,false,NM_LAYOUT_TILED_6_3)||
-                   (z.va<c.va+extent && c.va<z.va+layer))return deny("S8 extent");
+                   !resource(z.va,layer,4096,false,NM_LAYOUT_TILED_6_3))return deny("S8 extent");
+                for(unsigned m=0;m<fb.color_count;++m){
+                    if(fb.colors[m].va && z.va<fb.colors[m].va+cext[m] && fb.colors[m].va<z.va+layer)
+                        return deny("S8 extent");
+                }
                 // Require the same lease for reads and writes. A nearby
                 // D32 plane or a separate view cannot authorize S8 access.
                 bool mapped=false;
@@ -785,8 +896,11 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                    z.sample_count>1)return deny("depth layout");
                 const uint64_t need=uint64_t(z.stride_bytes)*((z.height+15)&~15u);
                 if(need>z.size_bytes||!resource(z.va,need,4096,true,NM_LAYOUT_TILED_6_3)||
-                   !resource(z.va,need,4096,false,NM_LAYOUT_TILED_6_3)||
-                   (z.va<c.va+extent && c.va<z.va+need))return deny("depth extent");
+                   !resource(z.va,need,4096,false,NM_LAYOUT_TILED_6_3))return deny("depth extent");
+                for(unsigned m=0;m<fb.color_count;++m){
+                    if(fb.colors[m].va && z.va<fb.colors[m].va+cext[m] && fb.colors[m].va<z.va+need)
+                        return deny("depth extent");
+                }
                 depth.va=z.va;depth.pitch=z.stride_bytes;depth.layer=uint32_t(need);
                 if(z.load_action==NM_LOAD_ACTION_CLEAR){
                     if(!clear_color(s,{fb.width,fb.height,z.stride_bytes,z.pixel_format},z.va,done,z.clear_value))
@@ -794,35 +908,39 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                     ++clears;
                 }
             }
-            vertex={};rt=c.va;active=true;vs=fs=table[0]=table[1]=tableBytes[0]=tableBytes[1]=0;
+            vertex={};rt=firstActiveVa;active=true;vs=fs=table[0]=table[1]=tableBytes[0]=tableBytes[1]=0;
             p={};constants.clear();std::memset(ubos,0,sizeof(ubos));haveViewport=false;dirty=false;
-            if(c.load_action==NM_LOAD_ACTION_CLEAR){
-                if(!clear_color(s,fb,rt,done,c.clear_value))return deny("clear");
-                ++clears;
+            for(unsigned m=0;m<fb.color_count;++m){
+                if(fb.colors[m].va && rp.colors[m].load_action==NM_LOAD_ACTION_CLEAR){
+                    if(!clear_color(s,{fb.width,fb.height,fb.colors[m].pitch,fb.colors[m].format},
+                                    fb.colors[m].va,done,rp.colors[m].clear_value))return deny("clear");
+                    ++clears;
+                }
             }
             break;
         }
         case NM_CMD_BIND_RENDER_PIPELINE:{
             NmRenderPipelinePayload rp{};
-            if(!get(rp)||a[2]||a[3]||a[4]||rp.mrt0_format!=fb.format)return deny("non-inline PSO");
+            if(!get(rp)||a[2]||a[3]||a[4])return deny("non-inline PSO");
             constexpr size_t offset=sizeof(rp)+sizeof(NmRenderPipelineMrtExtPayload);
+            NmRenderPipelineMrtExtPayload mrtExt{};
             NmRenderPipelineLinkageExtPayload l{};
             if(cmd.payload_bytes<offset+sizeof(l))return deny("VPC extension");
+            std::memcpy(&mrtExt,payload+sizeof(rp),sizeof(mrtExt));
             std::memcpy(&l,payload+offset,sizeof(l));
-            if(log)std::fprintf(stderr,"Gen6 PSO regs=%u/%u blocks=%u/%u c=%u/%u coord=%x ij=%u blend=%u vary=%u stride=%u flags=%x\n",
+            if(log)std::fprintf(stderr,"Gen6 PSO regs=%u/%u blocks=%u/%u c=%u/%u coord=%x ij=%u mrts=%u vary=%u stride=%u flags=%x\n",
                 rp.vs_full_regs,rp.fs_full_regs,rp.vs_instrlen,rp.fs_instrlen,rp.vs_constlen_vec4s,rp.fs_constlen_vec4s,
-                l.fs_fragcoord_compmask,l.fs_ij_regid[0],rp.blend_enable,rp.num_nonpos_var,rp.vpc_stride,l.flags);
+                l.fs_fragcoord_compmask,l.fs_ij_regid[0],mrtExt.mrt_count,rp.num_nonpos_var,rp.vpc_stride,l.flags);
             // VFD destinations are shader registers, not persistent Metal
             // buffer bindings. The frontend re-emits attributes on a bind
             // only if this PSO has vertex attributes. Never replay a prior
             // vertex layout over a new bufferless/vertex-ID shader.
             p={};vertex={};constants.clear();
-            if(!set_pipeline(p,rp,l))return deny("shader or blend");
-            if(depth.s8){
-                if(rp.front_facing_cw>1||l.fs_stencilref_regid!=Invalid)
-                    return deny("S8 winding or shader reference");
-                depth.frontCW=rp.front_facing_cw!=0;
-            }
+            if(!set_pipeline(p,rp,mrtExt,l,fb))return deny("shader or blend");
+            if(rp.front_facing_cw>1)return deny("S8 winding or shader reference");
+            depth.frontCW=rp.front_facing_cw!=0;
+            if(depth.s8 && l.fs_stencilref_regid!=Invalid)
+                return deny("S8 winding or shader reference");
             if(!resource(rp.vs_va,128ull*p.vs_blocks,128)||!resource(rp.fs_va,128ull*p.ps_blocks,128))
                 return deny("shader allocation");
             if(cmd.payload_bytes>offset+sizeof(l)){
@@ -947,11 +1065,16 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                     restart=!(flags&NM_PRIM_RESTART_FLAG_DISABLE);
                 }
             }
-            if(p.fetch){
-                if(!resource(rt,uint64_t(fb.pitch)*fb.height,64))return deny("feedback read");
+            if(p.fetch_mask){
+                for(unsigned m=0;m<4;++m){
+                    if(!(p.fetch_mask&(1u<<m)))continue;
+                    if(m>=fb.color_count||!resource(fb.colors[m].va,uint64_t(fb.colors[m].pitch)*fb.height,64))
+                        return deny("feedback read");
+                }
                 if(dirty)flush_color(s,done);
                 invalidate(s);
             }
+            p.frontCW=depth.frontCW;
             framebuffer(s,rt,fb,p);
             depth.bind(s);
             p.fragment_table=table[1];
@@ -967,7 +1090,7 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                          draws,vertex.attr_count,p.link.psize_loc,p.link.stride_in_vpc,int(indexed));
             if((vertex.attr_count||vertex.binding_count)&&!vertex_input(s,vertex,resource))return deny("VFD binding");
             if(haveViewport&&!viewport(s,fb,view))return deny("viewport");
-            if(p.fetch && !feedback(s,fb,rt,done))return deny("feedback descriptor");
+            if(p.fetch_mask && !feedback(s,fb,p.fetch_mask,done))return deny("feedback descriptor");
             emit_ubos();
             if(!emit_constants())return deny("constant upload");
             if(p.dpWords){
@@ -990,7 +1113,9 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                 const auto op=CP_DRAW_INDX_OFFSET_0(.prim_type=type,.source_select=DI_SRC_SEL_AUTO_INDEX,.vis_cull=USE_VISIBILITY);
                 s.cmd(CP_DRAW_INDX_OFFSET,{lo(op.value),instances,count});
             }
-            dirty=true;blends+=p.blend;tex+=p.fragment_table!=0;
+            bool anyBlend=false;
+            for(unsigned m=0;m<p.mrt_count && m<4;++m)if(p.mrts[m].blend)anyBlend=true;
+            dirty=true;blends+=anyBlend;tex+=p.fragment_table!=0;
             break;
         }
         case NM_CMD_END_PASS:

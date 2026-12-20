@@ -736,5 +736,167 @@ int main(){
     assert(!vertex_input(stream,vi,valid));
     vi.attrs[0].buffer_index=0;vi.bindings[0].size_bytes=256;
     assert(!vertex_input(stream,vi,valid));
+    // Gen6 2-MRT + S8 + 0-MRT stencil-only + multi-MRT fb_fetch + FRAG_FACE.
+    {
+        const auto saved=w;
+        struct MrtWire {
+            NmCommandBatchHeader h{};
+            NmResourceDescriptor rs[6]{};
+            NmCommandRecord c[10]{};
+            struct {
+                NmRenderPassBeginPayload rp{};
+                NmRenderPipelinePayload pso{};
+                NmRenderPipelineMrtExtPayload ex{};
+                NmRenderPipelineLinkageExtPayload link{};
+                NmRenderPipelineExt2Payload x{};
+            } pd;
+            NmRenderPipelinePayload pso2{};
+            NmRenderPipelineMrtExtPayload ex2{};
+            NmRenderPipelineLinkageExtPayload link2{};
+        } mw{};
+        const uint64_t rt0=0x100010000,rt1=0x100050000,s8va=0x100200000;
+        mw.h.magic=NM_COMMAND_BATCH_MAGIC;
+        mw.h.abi_major=NM_COMMAND_BATCH_ABI_MAJOR;mw.h.abi_minor=NM_COMMAND_BATCH_ABI_MINOR;
+        mw.h.backend_kind=NM_BACKEND_XNU_ADRENO;mw.h.header_bytes=sizeof(mw.h);mw.h.total_bytes=sizeof(mw);
+        mw.h.address_space_generation=1;mw.h.command_count=7;mw.h.resource_count=6;
+        mw.h.resources_offset=offsetof(MrtWire,rs);mw.h.resources_bytes=sizeof(mw.rs);
+        mw.h.commands_offset=offsetof(MrtWire,c);mw.h.commands_bytes=mw.h.command_count*sizeof(mw.c[0]);
+        mw.h.payload_offset=offsetof(MrtWire,pd);mw.h.payload_bytes=sizeof(mw)-offsetof(MrtWire,pd);
+        mw.h.relocs_offset=mw.h.fences_offset=mw.h.total_bytes;
+        for(int i=0;i<4;++i)mw.rs[i]=w.rs[i];
+        mw.rs[0].gpu_addr.va=rt0;mw.rs[0].gpu_addr.size_bytes=256*1024;
+        mw.rs[4]=mw.rs[0];mw.rs[4].token.id=5;mw.rs[4].gpu_addr.va=rt1;mw.rs[4].gpu_addr.size_bytes=64*1024;
+        mw.rs[5]=mw.rs[0];mw.rs[5].token.id=6;mw.rs[5].gpu_addr.va=s8va;mw.rs[5].gpu_addr.size_bytes=16384;
+        mw.rs[5].layout=NM_LAYOUT_TILED_6_3;mw.rs[5].pixel_format=NM_FMT_STENCIL8;
+        mw.rs[5].width=128;mw.rs[5].height=64;mw.rs[5].stride_bytes=128;
+        auto &mrp=mw.pd.rp;mrp=rp;mrp.color_count=2;mrp.render_width=64;mrp.render_height=64;mrp.has_depth_stencil=1;
+        mrp.colors[0].va=rt0;mrp.colors[0].pixel_format=NM_FMT_RGBA16_FLOAT;mrp.colors[0].width=64;mrp.colors[0].height=64;
+        mrp.colors[0].stride_bytes=512;mrp.colors[0].size_bytes=512*64;mrp.colors[0].load_action=NM_LOAD_ACTION_CLEAR;
+        mrp.colors[1]=mrp.colors[0];mrp.colors[1].va=rt1;mrp.colors[1].pixel_format=NM_FMT_R16_FLOAT;
+        mrp.colors[1].stride_bytes=128;mrp.colors[1].size_bytes=128*64;
+        auto &mz=mrp.depth_stencil;mz={};mz.pixel_format=NM_FMT_STENCIL8;mz.layout=NM_LAYOUT_TILED_6_3;
+        mz.width=128;mz.height=64;mz.stride_bytes=128;mz.array_pitch_bytes=8192;mz.size_bytes=8192;mz.va=s8va;mz.sample_count=1;
+        mz.flags=NM_ATT_FLAG_HAS_STENCIL_ACTIONS|(NM_LOAD_ACTION_CLEAR<<NM_ATT_FLAG_STENCIL_LOAD_SHIFT)|
+                 (NM_STORE_ACTION_STORE<<NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+        mw.pd.pso=p;mw.pd.pso.mrt0_format=NM_FMT_RGBA16_FLOAT;mw.pd.pso.fs_flags=3u<<8;
+        mw.pd.ex.mrt_count=2;mw.pd.ex.fs_depth_regid=Invalid;mw.pd.ex.fs_smask_regid=Invalid;
+        mw.pd.ex.mrts[0]={NM_FMT_RGBA16_FLOAT,15,1,NM_BLEND_SRC_ALPHA,NM_BLEND_ONE_MINUS_SRC_ALPHA,NM_BLEND_OP_ADD,
+                          NM_BLEND_ONE,NM_BLEND_ONE_MINUS_SRC_ALPHA,NM_BLEND_OP_ADD,0,1,0};
+        mw.pd.ex.mrts[1]={NM_FMT_R16_FLOAT,1,0,NM_BLEND_ONE,NM_BLEND_ZERO,NM_BLEND_OP_ADD,
+                          NM_BLEND_ONE,NM_BLEND_ZERO,NM_BLEND_OP_ADD,4,0,0};
+        mw.pd.link=w.pd.link;mw.pd.link.fs_stencilref_regid=Invalid;
+        mw.pd.link.flags|=NM_LINK_FLAG_FRAG_FACE;mw.pd.link.fs_face_regid=8;
+        mw.pso2=p;mw.pso2.mrt0_format=NM_FMT_RGBA16_FLOAT;mw.pso2.ps_output_regid=Invalid;mw.pso2.fs_flags=0;
+        mw.ex2.mrt_count=2;mw.ex2.fs_depth_regid=Invalid;mw.ex2.fs_smask_regid=Invalid;
+        mw.ex2.mrts[0]={NM_FMT_RGBA16_FLOAT,0,0,NM_BLEND_ONE,NM_BLEND_ZERO,NM_BLEND_OP_ADD,NM_BLEND_ONE,NM_BLEND_ZERO,NM_BLEND_OP_ADD,Invalid,0,0};
+        mw.ex2.mrts[1]={NM_FMT_R16_FLOAT,0,0,NM_BLEND_ONE,NM_BLEND_ZERO,NM_BLEND_OP_ADD,NM_BLEND_ONE,NM_BLEND_ZERO,NM_BLEND_OP_ADD,Invalid,0,0};
+        mw.link2=w.pd.link;mw.link2.fs_stencilref_regid=Invalid;
+        mw.c[0].opcode=NM_CMD_BEGIN_PASS;mw.c[0].payload_bytes=sizeof(mrp);
+        mw.c[1].opcode=NM_CMD_BIND_RENDER_PIPELINE;mw.c[1].payload_offset=sizeof(mrp);mw.c[1].payload_bytes=sizeof(mw.pd)-sizeof(mrp);
+        mw.c[2].opcode=NM_CMD_SET_GRAPHICS_BINDLESS;mw.c[2].inline_args[1]=desc;
+        mw.c[3]={};mw.c[3].opcode=NM_CMD_DRAW_PRIMITIVES;mw.c[3].inline_args[0]=NM_PRIM_TRIANGLE_LIST;
+        mw.c[3].inline_args[1]=3ull<<32;mw.c[3].inline_args[2]=1;
+        mw.c[4].opcode=NM_CMD_BIND_RENDER_PIPELINE;mw.c[4].payload_offset=offsetof(MrtWire,pso2)-offsetof(MrtWire,pd);
+        mw.c[4].payload_bytes=sizeof(mw.pso2)+sizeof(mw.ex2)+sizeof(mw.link2);
+        mw.c[5]=mw.c[3];
+        mw.c[6].opcode=NM_CMD_END_PASS;
+        auto mrun=[&](){const auto *ptr=reinterpret_cast<const uint8_t*>(&mw);
+            auto st=nm_command_batch_validate_opts(ptr,sizeof(mw),1,0);
+            if(st!=NM_EMIT_OK)return st;
+            return nm::pm4::emit_gen6(ptr,mw.h,l,out);};
+        assert(mrun()==NM_EMIT_OK);
+        unsigned drawIdx=0,tsize2=0,fb2=0,faceProg=0,faceIn=0,srgbSeen=0;
+        uint32_t lastRbMrt=0,lastSpMrt=0,lastSpMask=0,lastRbMask=0,lastSpBlend=0,lastRbBlend=0;
+        for(size_t j=0;j<out.words.size();){
+            const auto op=out.words[j++];
+            const unsigned n=(op>>28)==7?op&0x3fffu:op&127u;
+            assert(n<=out.words.size()-j);
+            const auto *v=out.words.data()+j;
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_PS_MRT_CNTL,1))lastRbMrt=v[0];
+            if(op==pm4_pkt4_hdr(REG_A6XX_SP_PS_MRT_CNTL,1))lastSpMrt=v[0];
+            if(op==pm4_pkt4_hdr(REG_A6XX_SP_PS_OUTPUT_MASK,1))lastSpMask=v[0];
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_PS_OUTPUT_MASK,1))lastRbMask=v[0];
+            if(op==pm4_pkt4_hdr(REG_A6XX_SP_BLEND_CNTL,1))lastSpBlend=v[0];
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_BLEND_CNTL,1))lastRbBlend=v[0];
+            if(op==pm4_pkt4_hdr(REG_A6XX_SP_PS_TSIZE,1)&&v[0]==2)++tsize2;
+            if(op==pm4_pkt7_hdr(CP_MEM_WRITE,34))++fb2;
+            if(op==pm4_pkt4_hdr(SP_REG_PROG_ID_0(A6XX).reg,1)&&(v[0]&0xffu)==8u)++faceProg;
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_PS_INPUT_CNTL,1)&&(v[0]&A6XX_RB_PS_INPUT_CNTL_FACENESS))++faceIn;
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_SRGB_CNTL,1))srgbSeen=v[0];
+            if(op==pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3)){
+                if(drawIdx==0){
+                    assert(lastRbMrt==2&&lastSpMrt==2&&lastSpMask==0xffu&&lastRbMask==0xffu);
+                    assert((lastSpBlend&0x1ffu)==(1u|A6XX_SP_BLEND_CNTL_INDEPENDENT_BLEND_EN));
+                    assert((lastRbBlend&0x1ffu)==(1u|A6XX_RB_BLEND_CNTL_INDEPENDENT_BLEND));
+                }else{
+                    assert(lastRbMrt==2&&lastSpMrt==2&&lastSpMask==0u&&lastRbMask==0u);
+                }
+                ++drawIdx;
+            }
+            j+=n;
+        }
+        std::printf("MRT check: drawIdx=%u tsize2=%u fb2=%u faceProg=%u faceIn=%u srgb=%u\n",
+                    drawIdx,tsize2,fb2,faceProg,faceIn,srgbSeen);
+        assert(drawIdx==2&&tsize2==1&&fb2==1&&faceProg==1&&faceIn==1&&srgbSeen==0);
+        // sRGB MRT0 variant.
+        mrp.colors[0].pixel_format=mw.pd.pso.mrt0_format=mw.pd.ex.mrts[0].pixel_format=
+            mw.pso2.mrt0_format=mw.ex2.mrts[0].pixel_format=NM_FMT_BGRA8_UNORM_SRGB;
+        assert(mrun()==NM_EMIT_OK);
+        bool foundSrgb=false;
+        for(size_t j=0;j+1<out.words.size();++j)
+            if(out.words[j]==pm4_pkt4_hdr(REG_A6XX_RB_SRGB_CNTL,1)&&(out.words[j+1]&1u))foundSrgb=true;
+        assert(foundSrgb);
+        mrp.colors[0].pixel_format=mw.pd.pso.mrt0_format=mw.pd.ex.mrts[0].pixel_format=
+            mw.pso2.mrt0_format=mw.ex2.mrts[0].pixel_format=NM_FMT_RGBA16_FLOAT;
+        // 6 negative MRT rejection checks.
+        auto mrej=[&](){assert(mrun()!=NM_EMIT_OK&&out.words.empty()&&out.segments.empty());};
+        mrp.color_count=5;mrej();mrp.color_count=2;
+        mrp.colors[1].va=rt0;mrej();mrp.colors[1].va=rt1;
+        mw.pd.ex.mrts[1].pixel_format=NM_FMT_BGRA8_UNORM;mrej();mw.pd.ex.mrts[1].pixel_format=NM_FMT_R16_FLOAT;
+        mw.pd.ex.mrts[1].blend_enable=1;mw.pd.ex.mrts[1].src_rgb_factor=NM_BLEND_SRC1_ALPHA;mrej();
+        mw.pd.ex.mrts[1].blend_enable=0;mw.pd.ex.mrts[1].src_rgb_factor=NM_BLEND_ONE;
+        mw.pd.pso.fs_flags=1u<<10;mrej();mw.pd.pso.fs_flags=3u<<8;
+        mz.va=mw.rs[5].gpu_addr.va=rt1;mrej();mz.va=mw.rs[5].gpu_addr.va=s8va;
+        w=saved;
+        puts("Gen6 MRT: 2-MRT + S8 + 0-MRT stencil-only + fb_fetch=2 + FRAG_FACE + sRGB + 6 rejects PASS");
+    }
+    // Gen6 linear non-RT op=23 (TEXTURE_TO_BUFFER) copy formats.
+    {
+        const auto saved=w;
+        struct CopyWire {
+            NmCommandBatchHeader h{};
+            NmResourceDescriptor rs[2]{};
+            NmCommandRecord c[1]{};
+            NmBufferTextureCopyPayload cp{};
+        } cw{};
+        const uint64_t tva=0x100010000,bva=0x100050000;
+        cw.h.magic=NM_COMMAND_BATCH_MAGIC;
+        cw.h.abi_major=NM_COMMAND_BATCH_ABI_MAJOR;cw.h.abi_minor=NM_COMMAND_BATCH_ABI_MINOR;
+        cw.h.backend_kind=NM_BACKEND_XNU_ADRENO;cw.h.header_bytes=sizeof(cw.h);cw.h.total_bytes=sizeof(cw);
+        cw.h.address_space_generation=1;cw.h.command_count=1;cw.h.resource_count=2;
+        cw.h.resources_offset=offsetof(CopyWire,rs);cw.h.resources_bytes=sizeof(cw.rs);
+        cw.h.commands_offset=offsetof(CopyWire,c);cw.h.commands_bytes=sizeof(cw.c);
+        cw.h.payload_offset=offsetof(CopyWire,cp);cw.h.payload_bytes=sizeof(cw.cp);
+        cw.h.relocs_offset=cw.h.fences_offset=cw.h.total_bytes;
+        cw.rs[0]=w.rs[0];cw.rs[0].token.id=1;cw.rs[0].gpu_addr.va=tva;cw.rs[0].gpu_addr.size_bytes=65536;cw.rs[0].visibility.gpu_access_mask=1;
+        cw.rs[1]=w.rs[0];cw.rs[1].token.id=2;cw.rs[1].gpu_addr.va=bva;cw.rs[1].gpu_addr.size_bytes=65536;cw.rs[1].visibility.gpu_access_mask=2;
+        cw.c[0].opcode=NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;cw.c[0].payload_bytes=sizeof(cw.cp);
+        auto crun=[&](){const auto *ptr=reinterpret_cast<const uint8_t*>(&cw);
+            auto st=nm_command_batch_validate_opts(ptr,sizeof(cw),1,0);
+            if(st!=NM_EMIT_OK)return st;
+            return nm::pm4::emit_gen6(ptr,cw.h,l,out);};
+        auto &cp=cw.cp;
+        cp.buf_va=bva;cp.tex_va=tva;cp.tex_size_bytes=65536;
+        cp.tex_width=64;cp.tex_height=16;cp.copy_width=64;cp.copy_height=1;
+        cp.buf_bytes_per_row=0;cp.tex_bytes_per_row=256;cp.pixel_format=NM_FMT_R32_UINT;cp.tex_layout=NM_LAYOUT_LINEAR;
+        assert(crun()==NM_EMIT_OK&&std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_MEMCPY,5))==1);
+        cp.pixel_format=NM_FMT_RGBA32_FLOAT;cp.tex_bytes_per_row=1024;cp.buf_bytes_per_row=1024;cp.copy_height=4;
+        assert(crun()==NM_EMIT_OK&&std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_MEMCPY,5))==1);
+        cp.pixel_format=NM_FMT_BC1_RGBA;assert(crun()!=NM_EMIT_OK&&out.words.empty());
+        cp.pixel_format=NM_FMT_RGBA32_FLOAT;cp.tex_layout=NM_LAYOUT_TILED_6_3;assert(crun()!=NM_EMIT_OK&&out.words.empty());
+        cp.tex_layout=NM_LAYOUT_LINEAR;cp.tex_bytes_per_row=512;assert(crun()!=NM_EMIT_OK&&out.words.empty());
+        w=saved;
+        puts("Gen6 linear op=23: R32_UINT 1-row(bpr=0), RGBA32_FLOAT multi-row, 3 rejects PASS");
+    }
     puts("Gen6: two passes, 4 draws, 5 blend operations, clear, texture tables, feedback, partial D32, indexed, VFD, 24 rejection cases PASS");
 }

@@ -45518,42 +45518,61 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (openGLModeEnabled ? (1ULL << 39) : 0ULL);
 #ifdef NM_SPX_GEN6
     if (st->_devInfo.chip_id == NM_AIR_CHIP_ADRENO_680_1) {
-        const auto color = descriptor.colorAttachments[0];
+        auto validColorFmt = [](MTLPixelFormat f) -> bool {
+            return f==MTLPixelFormatR8Unorm || f==MTLPixelFormatR16Float ||
+                   f==MTLPixelFormatRG16Float || f==MTLPixelFormatBGRA8Unorm ||
+                   f==MTLPixelFormatRGBA8Unorm || f==MTLPixelFormatBGRA8Unorm_sRGB ||
+                   f==MTLPixelFormatRGBA8Unorm_sRGB || f==MTLPixelFormatRGBA16Float ||
+                   f==MTLPixelFormatRGB10A2Unorm || f==MTLPixelFormatBGR10A2Unorm ||
+                   nm_v2_xr10::usesFP16(f);
+        };
+        auto validBlend = [](MTLRenderPipelineColorAttachmentDescriptor *ca) -> bool {
+            return !ca.blendingEnabled ||
+                   (ca.sourceRGBBlendFactor<=MTLBlendFactorOneMinusDestinationAlpha &&
+                    ca.sourceAlphaBlendFactor<=MTLBlendFactorOneMinusDestinationAlpha &&
+                    ca.destinationRGBBlendFactor<=MTLBlendFactorOneMinusDestinationAlpha &&
+                    ca.destinationAlphaBlendFactor<=MTLBlendFactorOneMinusDestinationAlpha);
+        };
+        unsigned activeColors = 0u, blendMask = 0u;
+        bool colorsOk = true;
+        MTLPixelFormat fmts[4]{};
+        for (NSUInteger idx = 0; idx < 4; ++idx) {
+            MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[idx];
+            if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+            fmts[idx] = ca.pixelFormat;
+            ++activeColors;
+            if (ca.blendingEnabled) blendMask |= (1u << idx);
+            if (!validColorFmt(ca.pixelFormat) || !validBlend(ca)) colorsOk = false;
+        }
+        bool tailOk = true;
+        for (NSUInteger idx = 4; idx < 8; ++idx) {
+            if (descriptor.colorAttachments[idx].pixelFormat != MTLPixelFormatInvalid) {
+                tailOk = false;
+                break;
+            }
+        }
         if (sampleCount!=1 || reqSampleCount!=1 || logicOpEnabled || openGLModeEnabled ||
+            activeColors==0 || !colorsOk || !tailOk ||
             (descriptor.depthAttachmentPixelFormat!=MTLPixelFormatInvalid &&
              descriptor.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float) ||
             (descriptor.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid &&
              (descriptor.stencilAttachmentPixelFormat!=MTLPixelFormatStencil8 ||
               descriptor.depthAttachmentPixelFormat!=MTLPixelFormatInvalid ||
               !fsFn || fsFn->_fsStencilrefRegid!=NM_AIR_INVALID_REGID)) ||
-            (color.pixelFormat!=MTLPixelFormatR8Unorm && color.pixelFormat!=MTLPixelFormatR16Float &&
-             color.pixelFormat!=MTLPixelFormatRG16Float &&
-             color.pixelFormat!=MTLPixelFormatBGRA8Unorm && color.pixelFormat!=MTLPixelFormatRGBA8Unorm &&
-             color.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB && color.pixelFormat!=MTLPixelFormatRGBA8Unorm_sRGB &&
-             color.pixelFormat!=MTLPixelFormatRGBA16Float && color.pixelFormat!=MTLPixelFormatRGB10A2Unorm &&
-             color.pixelFormat!=MTLPixelFormatBGR10A2Unorm && !nm_v2_xr10::usesFP16(color.pixelFormat)) ||
-            (color.blendingEnabled && (color.sourceRGBBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
-             color.sourceAlphaBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
-             color.destinationRGBBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
-             color.destinationAlphaBlendFactor>MTLBlendFactorOneMinusDestinationAlpha)) ||
             !vsFn->_hasAirCompiled || !fsFn->_hasAirCompiled ||
             !nm_spx_validate_stages(&vsFn->_airCompiled,&fsFn->_airCompiled)) {
-            nm_v2_oslog_err("SPX PSO rejected fmt=%u samples=%u z=%u s=%u blend=%d attrs=%u prefetch=%u",
-                unsigned(color.pixelFormat),unsigned(reqSampleCount),unsigned(descriptor.depthAttachmentPixelFormat),
-                unsigned(descriptor.stencilAttachmentPixelFormat),int(color.blendingEnabled),unsigned(attrCount),
+            nm_v2_oslog_err("SPX PSO rejected fmt=%u,%u,%u,%u samples=%u z=%u s=%u blend=%u attrs=%u prefetch=%u",
+                unsigned(fmts[0]),unsigned(fmts[1]),unsigned(fmts[2]),unsigned(fmts[3]),
+                unsigned(reqSampleCount),unsigned(descriptor.depthAttachmentPixelFormat),
+                unsigned(descriptor.stencilAttachmentPixelFormat),blendMask,unsigned(attrCount),
                 unsigned(fsFn->_fsPrefetch.count));
             if(error)*error=nm_make_error(NM_V2_ERR_UNSUPPORTED,[NSString stringWithFormat:
-                @"Unsupported A680 SYSMEM pipeline fmt=%u samples=%u depth=%u stencil=%u blend=%d attrs=%u prefetch=%u vs=%d fs=%d",
-                unsigned(color.pixelFormat),unsigned(reqSampleCount),unsigned(descriptor.depthAttachmentPixelFormat),
-                unsigned(descriptor.stencilAttachmentPixelFormat),int(color.blendingEnabled),unsigned(attrCount),
+                @"Unsupported A680 SYSMEM pipeline fmt=%u,%u,%u,%u samples=%u depth=%u stencil=%u blend=%u attrs=%u prefetch=%u vs=%d fs=%d",
+                unsigned(fmts[0]),unsigned(fmts[1]),unsigned(fmts[2]),unsigned(fmts[3]),
+                unsigned(reqSampleCount),unsigned(descriptor.depthAttachmentPixelFormat),
+                unsigned(descriptor.stencilAttachmentPixelFormat),blendMask,unsigned(attrCount),
                 unsigned(fsFn->_fsPrefetch.count),int(vsFn->_hasAirCompiled),int(fsFn->_hasAirCompiled)]);
             return nil;
-        }
-        for(NSUInteger idx=1;idx<8;++idx) {
-            if(descriptor.colorAttachments[idx].pixelFormat!=MTLPixelFormatInvalid) {
-                if(error)*error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Gen6 requires one color attachment");
-                return nil;
-            }
         }
     }
 #endif

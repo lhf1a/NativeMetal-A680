@@ -33,23 +33,32 @@ bool valid_prefetch_cmd(const T &c,unsigned cmd) {
            cmd>=TEX_PREFETCH_SAM&&cmd<=TEX_PREFETCH_GATHER4A;
 }
 struct Pipeline {
+    struct Mrt {
+        uint32_t regid=Invalid;
+        bool half=false;
+        uint32_t mask=15;
+        bool blend=false;
+        adreno_rb_blend_factor src_rgb=FACTOR_ONE,dst_rgb=FACTOR_ZERO;
+        adreno_rb_blend_factor src_a=FACTOR_ONE,dst_a=FACTOR_ZERO;
+        a3xx_rb_blend_opcode rgb_op=BLEND_DST_PLUS_SRC,a_op=BLEND_DST_PLUS_SRC;
+    };
     NmAirVsFsLinkage link{};
-    uint32_t vs_full, ps_full, vertex_id, color_id;
+    uint32_t vs_full, ps_full, vertex_id;
     uint32_t vs_blocks, ps_blocks;
     uint32_t vs_const=8,ps_const=0,vs_branch=0,ps_branch=0;
     uint32_t ij[7]={Invalid,Invalid,Invalid,Invalid,Invalid,Invalid,Invalid};
     uint32_t coord_mask=0,xy=Invalid,zw=Invalid;
-    bool wide=true,half=false,pixlod=false,quad=false;
+    bool wide=true,pixlod=false,quad=false;
     uint64_t fragment_table=0;
     uint32_t instance_id=Invalid;
     uint32_t dpOffset=0,dpWords=0;
-    uint32_t mask=15;
-    bool blend=false,fetch=false,lateZ=false,eoq=false;
+    uint32_t mrt_count=1;
+    Mrt mrts[4]{};
+    uint8_t fetch_mask=0;
+    uint32_t face_regid=Invalid;
+    bool frontCW=false,lateZ=false,eoq=false;
     NmFsPrefetchPayload prefetch{};
     spx680::Scratch vsScratch{}, psScratch{};
-    adreno_rb_blend_factor src_rgb=FACTOR_ONE,dst_rgb=FACTOR_ZERO;
-    adreno_rb_blend_factor src_a=FACTOR_ONE,dst_a=FACTOR_ZERO;
-    a3xx_rb_blend_opcode rgb_op=BLEND_DST_PLUS_SRC,a_op=BLEND_DST_PLUS_SRC;
 };
 struct Stream {
     uint32_t *out;
@@ -118,7 +127,8 @@ bool link(Pipeline &p, const NmAirCompiledShader &v,const NmAirCompiledShader &f
         l.vs_out_reg[0]!=0x0f0d0f11 || l.vs_vpc_dst[0]!=0x400 || l.vpc_interp_mode[0]!=0x55)
         return false;
     p.vs_full=vs.full_reg_footprint;p.ps_full=fs.full_reg_footprint;
-    p.vertex_id=vs.vs_vertex_id_regid;p.color_id=fs.fs_mrt_regid[0];
+    p.vertex_id=vs.vs_vertex_id_regid;
+    p.mrt_count=1;p.mrts[0]={};p.mrts[0].regid=fs.fs_mrt_regid[0];p.mrts[0].half=false;
     p.vs_blocks=vs.instrlen_blocks;p.ps_blocks=fs.instrlen_blocks;
     return true;
 }
@@ -135,9 +145,11 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     s.reg(SP_PS_CONST_CONFIG(A6XX,.constlen=p.ps_const,.enabled=true));
     s.reg(A6XX_SP_VS_CONFIG(.bindless_tex=true,.bindless_ubo=descriptors!=0,.enabled=true));
     s.reg(A6XX_SP_HS_CONFIG());s.reg(A6XX_SP_DS_CONFIG());s.reg(A6XX_SP_GS_CONFIG());
+    uint32_t ps_ntex=0;
+    for(unsigned i=0;i<4;++i)if(p.fetch_mask&(1u<<i))ps_ntex=i+1u;
     s.reg(A6XX_SP_PS_CONFIG(.bindless_tex=p.fragment_table!=0,
                                .bindless_samp=p.fragment_table!=0,
-                               .bindless_ubo=p.fragment_table!=0,.enabled=true,.ntex=uint32_t(p.fetch)));
+                               .bindless_ubo=p.fragment_table!=0,.enabled=true,.ntex=ps_ntex));
     s.reg(SP_GFX_USIZE(A6XX));
     s.reg(A6XX_SP_VS_CNTL_0(.fullregfootprint=p.vs_full,.branchstack=p.vs_branch,.mergedregs=true));
     s.reg(A6XX_SP_VS_INSTR_SIZE(p.vs_blocks));
@@ -207,7 +219,7 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
         s.reg(VPC_VARYING_REPLACE_MODE_MODE(A6XX,i,l.vpc_ps_repl_mode[i]));
     }
     s.reg(SP_LB_PARAM_LIMIT(A6XX,.primallocthreshold=7u));
-    s.reg(SP_REG_PROG_ID_0(A6XX,.faceregid=Invalid,.sampleid=Invalid,.samplemask=Invalid,.centerrhw=p.ij[3]));
+    s.reg(SP_REG_PROG_ID_0(A6XX,.faceregid=p.face_regid,.sampleid=Invalid,.samplemask=Invalid,.centerrhw=p.ij[3]));
     s.reg(SP_REG_PROG_ID_1(A6XX,.ij_persp_pixel=p.ij[0],.ij_linear_pixel=p.ij[4],
                           .ij_persp_centroid=p.ij[2],.ij_linear_centroid=p.ij[5]));
     s.reg(SP_REG_PROG_ID_2(A6XX,.ij_persp_sample=p.ij[1],.ij_linear_sample=p.ij[6],
@@ -215,21 +227,31 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     s.reg(SP_REG_PROG_ID_3(A6XX,.linelengthregid=Invalid,.foveationqualityregid=Invalid));
     s.reg(SP_PS_WAVE_CNTL(A6XX,.threadsize=wave,.varyings=vary));
     const bool needW = p.coord_mask || p.ij[3]!=Invalid;
+    const bool faceness = p.face_regid!=Invalid;
     s.reg(GRAS_CL_INTERP_CNTL(A6XX,.ij_persp_pixel=p.ij[0]!=Invalid,.ij_persp_centroid=p.ij[2]!=Invalid,.ij_persp_sample=p.ij[1]!=Invalid,
         .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[5]!=Invalid,.ij_linear_sample=p.ij[6]!=Invalid,
-        .coord_mask=p.coord_mask,.centerrhw=p.ij[3]!=Invalid));
+        .coord_mask=p.coord_mask,.faceness=faceness,.centerrhw=p.ij[3]!=Invalid));
     s.reg(A6XX_RB_INTERP_CNTL(.ij_persp_pixel=p.ij[0]!=Invalid,.ij_persp_centroid=p.ij[2]!=Invalid,.ij_persp_sample=p.ij[1]!=Invalid,
         .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[5]!=Invalid,.ij_linear_sample=p.ij[6]!=Invalid,
         .coord_mask=p.coord_mask,.interp_en=vary));
-    s.reg(A6XX_RB_PS_INPUT_CNTL(.centerrhw=p.ij[3]!=Invalid));s.reg(A6XX_RB_PS_SAMPLEFREQ_CNTL());
+    s.reg(A6XX_RB_PS_INPUT_CNTL(.faceness=faceness,.centerrhw=p.ij[3]!=Invalid));s.reg(A6XX_RB_PS_SAMPLEFREQ_CNTL());
     s.reg(GRAS_LRZ_PS_INPUT_CNTL(A6XX));s.reg(A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL());
     s.reg(A6XX_SP_PS_OUTPUT_CNTL(.depth_regid=Invalid,.sampmask_regid=Invalid,.stencilref_regid=Invalid));
-    s.reg(A6XX_SP_PS_OUTPUT_REG(0,.regid=p.color_id,.half_precision=p.half));
-    for(int i=1;i<8;i++)s.reg(A6XX_SP_PS_OUTPUT_REG(i,.regid=Invalid));
-    s.reg(A6XX_RB_PS_OUTPUT_CNTL());s.reg(A6XX_RB_PS_MRT_CNTL(.mrt=1));s.reg(A6XX_SP_PS_MRT_CNTL(.mrt=1));
+    uint32_t out_mask=0;
+    for(unsigned i=0;i<8;i++){
+        if(i<p.mrt_count && i<4 && p.mrts[i].regid!=Invalid){
+            s.reg(A6XX_SP_PS_OUTPUT_REG(i,.regid=p.mrts[i].regid,.half_precision=p.mrts[i].half));
+            out_mask|=(0xfu<<(4u*i));
+        }else{
+            s.reg(A6XX_SP_PS_OUTPUT_REG(i,.regid=Invalid));
+        }
+    }
+    s.reg(A6XX_RB_PS_OUTPUT_CNTL());
+    s.reg(A6XX_RB_PS_MRT_CNTL(.mrt=p.mrt_count));
+    s.reg(A6XX_SP_PS_MRT_CNTL(.mrt=p.mrt_count));
     // This mask describes the shader export, not the framebuffer write
     // mask. In particular an RGB-only target may still blend by src alpha.
-    s.reg(A6XX_SP_PS_OUTPUT_MASK(.dword=15));s.reg(A6XX_RB_PS_OUTPUT_MASK(.dword=15));
+    s.reg(A6XX_SP_PS_OUTPUT_MASK(.dword=out_mask));s.reg(A6XX_RB_PS_OUTPUT_MASK(.dword=out_mask));
     unsigned dirty=0;
     for(unsigned set=0;set<2;set++){
         uint64_t table=set?p.fragment_table:descriptors;
@@ -271,10 +293,19 @@ constexpr RenderFormat render_format(uint32_t f) {
     }
 }
 struct Frame {
+    struct ColorTarget {
+        uint64_t va=0;
+        uint32_t pitch=0,format=NM_FMT_NONE;
+    };
     uint32_t width=Width,height=Height,pitch=Pitch;
     uint32_t format=NM_FMT_BGRA8_UNORM;
+    uint32_t color_count=1;
+    ColorTarget colors[4]{};
 };
 void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
+    if(fb.color_count==1 && fb.colors[0].va==0 && target!=0){
+        fb.colors[0]={target,fb.pitch,fb.format};
+    }
     constexpr auto mode=RENDERING_PASS;
     s.cmd(CP_WAIT_FOR_IDLE,{});
     s.cmd(CP_SET_DRAW_STATE,{lo(CP_SET_DRAW_STATE__0(0,.disable_all_groups=true).value),0,0});
@@ -288,7 +319,7 @@ void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
     s.reg(A6XX_VFD_RENDER_MODE(mode));
     auto render=RB_RENDER_CNTL(A6XX,.ccusinglecachelinesize=2);
     s.cmd(CP_REG_WRITE,{TRACK_RENDER_CNTL,render.reg,lo(render.value)});
-    s.reg(GRAS_SC_CNTL(A6XX,.single_prim_mode=p.fetch?FLUSH_PER_OVERLAP_AND_OVERWRITE:NO_FLUSH,.ccusinglecachelinesize=2));
+    s.reg(GRAS_SC_CNTL(A6XX,.single_prim_mode=p.fetch_mask?FLUSH_PER_OVERLAP_AND_OVERWRITE:NO_FLUSH,.ccusinglecachelinesize=2));
     s.reg(GRAS_MODE_CNTL(A6XX,.dword=2));
     s.reg(A6XX_RB_MODE_CNTL(.dword=0x10));
     s.reg(A6XX_RB_WINDOW_OFFSET());s.reg(A6XX_RB_RESOLVE_WINDOW_OFFSET());
@@ -311,7 +342,7 @@ void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
     s.reg(RB_VIEWPORT_ZCLAMP_MIN(A6XX,0.0f));s.reg(RB_VIEWPORT_ZCLAMP_MAX(A6XX,1.0f));
     s.reg(GRAS_CL_GUARDBAND_CLIP_ADJ(A6XX,.horz=255,.vert=255));
     s.reg(GRAS_CL_CNTL(A6XX,.zero_gb_scale_z=true,.vp_clip_code_ignore=true));
-    s.reg(GRAS_SU_CNTL(A6XX,.linehalfwidth=0.5f));
+    s.reg(GRAS_SU_CNTL(A6XX,.front_cw=p.frontCW,.linehalfwidth=0.5f));
     s.reg(PC_CNTL(A6XX));
     s.reg(PC_STEREO_RENDERING_CNTL(A6XX));s.reg(A6XX_VFD_STEREO_RENDERING_CNTL());
     s.reg(VPC_RAST_STREAM_CNTL(A6XX));s.reg(VPC_SO_CNTL(A6XX));
@@ -326,20 +357,40 @@ void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
     s.reg(GRAS_SC_RAS_MSAA_CNTL(A6XX));s.reg(GRAS_SC_DEST_MSAA_CNTL(A6XX,.msaa_disable=true));
     s.reg(A6XX_RB_RAS_MSAA_CNTL());s.reg(A6XX_RB_DEST_MSAA_CNTL(.msaa_disable=true));
     s.reg(A6XX_RB_MSAA_SAMPLE_POS_CNTL());s.reg(GRAS_SC_MSAA_SAMPLE_POS_CNTL(A6XX));
-    s.reg(A6XX_RB_DITHER_CNTL());s.reg(SP_BLEND_CNTL(A6XX,.enable_blend=uint32_t(p.blend)));
-    s.reg(A6XX_RB_BLEND_CNTL(.blend_reads_dest=uint32_t(p.blend),.sample_mask=0xffff));
-    const auto color=render_format(fb.format);
-    s.reg(A6XX_RB_SRGB_CNTL(.srgb_mrt0=color.srgb));s.reg(A6XX_SP_SRGB_CNTL(.srgb_mrt0=color.srgb));
-    s.reg(GRAS_LRZ_MRT_BUFFER_INFO_0(A6XX,.color_format=color.hw));
-    s.reg(RB_MRT_BUF_INFO(A6XX,0,.color_format=color.hw,.color_tile_mode=TILE6_LINEAR,.color_swap=color.swap));
-    s.reg(A6XX_RB_MRT_PITCH(0,.rb_mrt_pitch=fb.pitch));s.reg(A6XX_RB_MRT_ARRAY_PITCH(0,.rb_mrt_array_pitch=((fb.pitch*fb.height+4095u)&~4095u)));
-    s.address(REG_A6XX_RB_MRT_BASE(0),target);
-    s.reg(A6XX_RB_MRT_BASE_GMEM(0,.dword=0));
-    s.reg(A6XX_SP_PS_MRT_REG(0,.color_format=color.hw));
-    s.reg(A6XX_RB_MRT_CONTROL(0,.color_blend_en=p.blend,.alpha_blend_en=p.blend,.component_enable=(p.mask&color.channels)));
-    s.reg(A6XX_RB_MRT_BLEND_CONTROL(0,.rgb_src_factor=p.src_rgb,.rgb_blend_opcode=p.rgb_op,
-        .rgb_dest_factor=p.dst_rgb,.alpha_src_factor=p.src_a,.alpha_blend_opcode=p.a_op,.alpha_dest_factor=p.dst_a));
-    for(int i=1;i<8;++i) {
+    s.reg(A6XX_RB_DITHER_CNTL());
+    uint32_t blend_mask=0;
+    bool srgb[4]{};
+    for(unsigned i=0;i<4;++i){
+        if(i<fb.color_count && fb.colors[i].va){
+            const auto col=render_format(fb.colors[i].format);
+            srgb[i]=col.srgb;
+            if(i<p.mrt_count && p.mrts[i].blend)blend_mask|=(1u<<i);
+        }
+    }
+    s.reg(SP_BLEND_CNTL(A6XX,.enable_blend=blend_mask,.independent_blend_en=true));
+    s.reg(A6XX_RB_BLEND_CNTL(.blend_reads_dest=blend_mask,.independent_blend=true,.sample_mask=0xffff));
+    s.reg(A6XX_RB_SRGB_CNTL(.srgb_mrt0=srgb[0],.srgb_mrt1=srgb[1],.srgb_mrt2=srgb[2],.srgb_mrt3=srgb[3]));
+    s.reg(A6XX_SP_SRGB_CNTL(.srgb_mrt0=srgb[0],.srgb_mrt1=srgb[1],.srgb_mrt2=srgb[2],.srgb_mrt3=srgb[3]));
+    s.reg(GRAS_LRZ_MRT_BUFFER_INFO_0(A6XX,.color_format=fb.colors[0].va?render_format(fb.colors[0].format).hw:FMT6_NONE));
+    for(unsigned i=0;i<4;++i){
+        if(i<fb.color_count && fb.colors[i].va){
+            const auto &ct=fb.colors[i];
+            const auto col=render_format(ct.format);
+            const auto m=i<p.mrt_count?p.mrts[i]:Pipeline::Mrt{};
+            s.reg(RB_MRT_BUF_INFO(A6XX,i,.color_format=col.hw,.color_tile_mode=TILE6_LINEAR,.color_swap=col.swap));
+            s.reg(A6XX_RB_MRT_PITCH(i,.rb_mrt_pitch=ct.pitch));
+            s.reg(A6XX_RB_MRT_ARRAY_PITCH(i,.rb_mrt_array_pitch=((ct.pitch*fb.height+4095u)&~4095u)));
+            s.address(REG_A6XX_RB_MRT_BASE(i),ct.va);
+            s.reg(A6XX_RB_MRT_BASE_GMEM(i,.dword=0));
+            s.reg(A6XX_SP_PS_MRT_REG(i,.color_format=col.hw));
+            s.reg(A6XX_RB_MRT_CONTROL(i,.color_blend_en=m.blend,.alpha_blend_en=m.blend,.component_enable=(m.mask&col.channels)));
+            s.reg(A6XX_RB_MRT_BLEND_CONTROL(i,.rgb_src_factor=m.src_rgb,.rgb_blend_opcode=m.rgb_op,
+                .rgb_dest_factor=m.dst_rgb,.alpha_src_factor=m.src_a,.alpha_blend_opcode=m.a_op,.alpha_dest_factor=m.dst_a));
+        }else{
+            s.reg(A6XX_RB_MRT_CONTROL(i));s.reg(RB_MRT_BUF_INFO(A6XX,i));s.reg(A6XX_SP_PS_MRT_REG(i));
+        }
+    }
+    for(int i=4;i<8;++i) {
         s.reg(A6XX_RB_MRT_CONTROL(i));s.reg(RB_MRT_BUF_INFO(A6XX,i));s.reg(A6XX_SP_PS_MRT_REG(i));
     }
 }
@@ -442,22 +493,27 @@ bool nm_spx_validate_stages(const NmAirCompiledShader *v,const NmAirCompiledShad
             }
         }
     }
-    auto deny=[](const char *what){
+    auto deny=[&](const char *what){
         if(std::getenv("NM_SPX_TRACE_BATCH"))std::fprintf(stderr,"SPX PSO refusal: %s\n",what);
 #if defined(__APPLE__) && defined(NM_SPX_GEN6)
         static std::atomic<unsigned> refused{0};
-        if(refused.fetch_add(1,std::memory_order_relaxed)<12)
-            os_log_error(OS_LOG_DEFAULT,"SPX Gen6 stage rejection: %{public}s",what);
+        if(refused.fetch_add(1,std::memory_order_relaxed)<24)
+            os_log_error(OS_LOG_DEFAULT,"SPX Gen6 stage rejection: %{public}s mrt=%x fetch=%x flags=%x clip=%x attr=%u pf=%u",
+                         what,b.fs_mrt_written_mask,b.fb_fetch_mask,b.flags,a.vs_clip_mask,a.attr_in,b.num_sampler_prefetch);
 #endif
         return false;
     };
     // Accept by reflected capabilities, not shader names or digests.
     if(a.chip_id!=NM_AIR_CHIP_ADRENO_680_1 || b.chip_id!=a.chip_id ||
-       a.stage!=NM_AIR_STAGE_VERTEX || b.stage!=NM_AIR_STAGE_FRAGMENT ||
-       a.attr_in>16 || a.vs_clip_mask || b.fs_mrt_written_mask!=1 || b.fb_fetch_mask>1 ||
-       b.num_sampler_prefetch>4 || b.fs_fragcoord_compmask>15 ||
-       (b.flags&(NM_AIR_REFL_DUAL_SRC_BLEND|NM_AIR_REFL_WRITES_DEPTH|NM_AIR_REFL_WRITES_SMASK|
-                 NM_AIR_REFL_SAMPLE_SHADING|NM_AIR_REFL_FRAG_FACE)))return deny("pipeline");
+       a.stage!=NM_AIR_STAGE_VERTEX || b.stage!=NM_AIR_STAGE_FRAGMENT)return deny("stage");
+    if(a.attr_in>16)return deny("attr");
+    if(a.vs_clip_mask)return deny("clip");
+    if(b.fs_mrt_written_mask&~0xfu)return deny("mrt mask");
+    if(b.fb_fetch_mask&~0xfu)return deny("fb fetch");
+    if(b.num_sampler_prefetch>4)return deny("prefetch count");
+    if(b.fs_fragcoord_compmask>15)return deny("fragcoord");
+    if(b.flags&NM_AIR_REFL_DUAL_SRC_BLEND)return deny("dual src");
+    if(b.flags&(NM_AIR_REFL_WRITES_DEPTH|NM_AIR_REFL_WRITES_SMASK|NM_AIR_REFL_SAMPLE_SHADING))return deny("fs output flags");
     if(b.num_sampler_prefetch){
         if(b.prefetch_bary_type>=7)return deny("prefetch bary");
         unsigned ij=b.fs_ij_regid[b.prefetch_bary_type];
@@ -480,7 +536,7 @@ bool nm_spx_validate_stages(const NmAirCompiledShader *v,const NmAirCompiledShad
                x.desc_slot<16 && !(x.access&NM_AIR_ACCESS_WRITE))continue;
             if(x.access&NM_AIR_ACCESS_WRITE || x.desc_slot>=256 ||
                x.desc_set!=(sh==v?0u:1u))return deny("binding set/access");
-            if(x.kind==NM_AIR_BIND_FRAMEBUFFER_FETCH && sh==f && b.fb_fetch_mask==1 && x.metal_index==0)continue;
+            if(x.kind==NM_AIR_BIND_FRAMEBUFFER_FETCH && sh==f && x.metal_index<4 && (b.fb_fetch_mask&(1u<<x.metal_index)))continue;
             // The shared A6xx packer provides ordinary 2D/array and 3D
             // read-only descriptors. 3D must not be an array or cube.
             if(x.kind==NM_AIR_BIND_TEXTURE && sh==f &&
