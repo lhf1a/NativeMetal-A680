@@ -7148,7 +7148,7 @@ impl CommandPlan {
                         resource_count: 1,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [u64::from(slot), va, 0, 0, 0],
+                        inline_args: [u64::from(slot), va, req_bytes, 0, 0],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,

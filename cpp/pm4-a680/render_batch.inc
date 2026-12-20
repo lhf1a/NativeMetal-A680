@@ -122,7 +122,8 @@ void invalidate(Stream &s){
 bool clear_color(Stream &s,const Frame &fb,uint64_t va,uint64_t done,const uint32_t *bits) {
     const bool depth=fb.format==NM_FMT_DEPTH32_FLOAT;
     const auto color=render_format(fb.format);
-    const bool half=color.hw==FMT6_16_16_16_16_FLOAT;
+    const bool half=color.hw==FMT6_16_FLOAT || color.hw==FMT6_16_16_FLOAT ||
+                    color.hw==FMT6_16_16_16_16_FLOAT;
     const bool ten=color.hw==FMT6_10_10_10_2_UNORM_DEST;
     if(!depth&&!color.bytes)return false;
     uint32_t col[4]{};
@@ -151,9 +152,9 @@ bool clear_color(Stream &s,const Frame &fb,uint64_t va,uint64_t done,const uint3
     s.cmd(CP_WAIT_FOR_IDLE,{});s.cmd(CP_SET_MARKER,{12});
     s.reg(RB_CCU_CNTL(A6XX,.color_offset=4*65536));
     s.reg(A6XX_RB_A2D_PIXEL_CNTL());
-    s.reg(A6XX_RB_A2D_BLT_CNTL(.solid_color=true,.color_format=fmt,.mask=15,.ifmt=ifmt));
-    s.reg(GRAS_A2D_BLT_CNTL(A6XX,.solid_color=true,.color_format=fmt,.mask=15,.ifmt=ifmt));
-    s.reg(SP_A2D_OUTPUT_INFO(A6XX,.half_precision=half,.color_format=ten?FMT6_16_16_16_16_FLOAT:fmt,.mask=15));
+    s.reg(A6XX_RB_A2D_BLT_CNTL(.solid_color=true,.color_format=fmt,.mask=color.channels,.ifmt=ifmt));
+    s.reg(GRAS_A2D_BLT_CNTL(A6XX,.solid_color=true,.color_format=fmt,.mask=color.channels,.ifmt=ifmt));
+    s.reg(SP_A2D_OUTPUT_INFO(A6XX,.half_precision=half,.color_format=ten?FMT6_16_16_16_16_FLOAT:fmt,.mask=color.channels));
     s.reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format=fmt,.tile_mode=depth?TILE6_3:TILE6_LINEAR));
     s.address(REG_A6XX_RB_A2D_DEST_BUFFER_BASE,va);
     s.reg(A6XX_RB_A2D_DEST_BUFFER_PITCH(fb.pitch));
@@ -167,14 +168,111 @@ bool clear_color(Stream &s,const Frame &fb,uint64_t va,uint64_t done,const uint3
     return s.good;
 }
 
+// Standalone Metal Stencil8. On Gen6 an S8-only attachment has D32
+// format metadata but its only storage is the tiled one-byte S8 plane.
+// Depth testing, depth reads and depth writes MUST all stay disabled.
+bool clear_s8(Stream &s,const Frame &fb,uint64_t va,uint32_t pitch,uint64_t done,uint32_t value){
+    // Integer, not normalized: clearing to 0x37 must not produce 0xff.
+    s.cmd(CP_WAIT_FOR_IDLE,{});s.cmd(CP_SET_MARKER,{12});
+    s.reg(RB_CCU_CNTL(A6XX,.color_offset=4*65536));
+    s.reg(A6XX_RB_A2D_PIXEL_CNTL());
+    s.reg(A6XX_RB_A2D_BLT_CNTL(.solid_color=true,.color_format=FMT6_8_UINT,.mask=15,.ifmt=R2D_INT8));
+    s.reg(GRAS_A2D_BLT_CNTL(A6XX,.solid_color=true,.color_format=FMT6_8_UINT,.mask=15,.ifmt=R2D_INT8));
+    s.reg(SP_A2D_OUTPUT_INFO(A6XX,.ifmt_type=OUTPUT_IFMT_2D_UINT,.color_format=FMT6_8_UINT,.mask=15));
+    s.reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format=FMT6_8_UINT,.tile_mode=TILE6_3));
+    s.address(REG_A6XX_RB_A2D_DEST_BUFFER_BASE,va);
+    s.reg(A6XX_RB_A2D_DEST_BUFFER_PITCH(pitch));
+    s.reg(GRAS_A2D_DEST_TL(A6XX,.x=0,.y=0));
+    s.reg(GRAS_A2D_DEST_BR(A6XX,.x=fb.width-1,.y=fb.height-1));
+    s.word(pm4_pkt4_hdr(REG_A6XX_RB_A2D_CLEAR_COLOR_DW0,4));
+    s.word(value&255u);s.word(0);s.word(0);s.word(0);
+    s.cmd(CP_WAIT_FOR_IDLE,{});s.cmd(CP_BLIT,{3});
+    flush_color(s,done);invalidate(s);
+    s.cmd(CP_EVENT_WRITE,{0x18});s.cmd(CP_WAIT_FOR_IDLE,{});
+    return s.good;
+}
+
+struct S8Face {
+    adreno_compare_func compare;
+    adreno_stencil_op fail,pass,zfail;
+    unsigned write;
+};
+
+S8Face s8_face(uint32_t bits,uint32_t write){
+    // A missing face uses independent ALWAYS/KEEP and never writes. Do
+    // not mirror the other face's replace operation into the nil face.
+    if(!bits)return {FUNC_ALWAYS,STENCIL_KEEP,STENCIL_KEEP,STENCIL_KEEP,0};
+    constexpr adreno_compare_func cmp[]={FUNC_NEVER,FUNC_LESS,FUNC_EQUAL,FUNC_LEQUAL,
+                                         FUNC_GREATER,FUNC_NOTEQUAL,FUNC_GEQUAL,FUNC_ALWAYS};
+    constexpr adreno_stencil_op ops[]={STENCIL_KEEP,STENCIL_ZERO,STENCIL_REPLACE,STENCIL_INCR_CLAMP,
+                                       STENCIL_DECR_CLAMP,STENCIL_INVERT,STENCIL_INCR_WRAP,STENCIL_DECR_WRAP};
+    return {cmp[bits&7],ops[(bits>>4)&7],ops[(bits>>8)&7],ops[(bits>>12)&7],write&255};
+}
+
+bool valid_s8_state(const NmDepthStencilPayload &ds) {
+    auto valid_face=[](uint32_t bits){
+        return !bits || ((bits&0x10000u) && !(bits&~0x17777u));
+    };
+    return ds.stencil_enable<=1 && !(ds.stencil_ref>>16) &&
+           valid_face(ds.stencil_front_word) && valid_face(ds.stencil_back_word);
+}
+
+void bind_s8(Stream &s,const NmDepthStencilPayload &ds,uint64_t va,
+             uint32_t pitch,uint32_t layer,bool frontCW){
+    const bool en=ds.stencil_enable!=0;
+    const auto mask=ds.stencil_read_write_mask;
+    const auto f=s8_face(ds.stencil_front_word,mask>>16);
+    const auto b=s8_face(ds.stencil_back_word,mask>>24);
+    // Gen6 has no stencil tilemode field. TILE6_3 is implicit with the
+    // separate stencil flag. No GMEM, UBWC, depth plane or LRZ access.
+    s.reg(A6XX_RB_DEPTH_CNTL());
+    s.reg(GRAS_SU_DEPTH_CNTL(A6XX));
+    s.reg(RB_DEPTH_BUFFER_INFO(A6XX,.depth_format=DEPTH6_32,.tilemode=TILE6_3));
+    s.reg(GRAS_SU_DEPTH_BUFFER_INFO(A6XX,.depth_format=DEPTH6_32));
+    s.reg(A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch=pitch));
+    s.reg(A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch=layer));
+    s.address(REG_A6XX_RB_DEPTH_BUFFER_BASE,va);
+    s.reg(A6XX_RB_DEPTH_GMEM_BASE(0));
+    s.address(REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE,0);
+    s.reg(A6XX_RB_DEPTH_FLAG_BUFFER_PITCH());
+    s.reg(RB_STENCIL_BUFFER_INFO(A6XX,.separate_stencil=true));
+    s.reg(A6XX_RB_STENCIL_BUFFER_PITCH(.rb_stencil_buffer_pitch=pitch));
+    s.reg(A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(.rb_stencil_buffer_array_pitch=layer));
+    s.address(REG_A6XX_RB_STENCIL_BUFFER_BASE,va);
+    s.reg(A6XX_RB_STENCIL_GMEM_BASE(0));
+    s.reg(GRAS_SU_CNTL(A6XX,.front_cw=frontCW,.linehalfwidth=0.5f));
+    s.reg(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode=A6XX_LATE_Z));
+    s.reg(GRAS_SU_DEPTH_PLANE_CNTL(A6XX,.z_mode=A6XX_LATE_Z));
+    s.reg(A6XX_RB_STENCIL_CNTL(.stencil_enable=en,.stencil_enable_bf=en,.stencil_read=en,
+        .func=f.compare,.fail=f.fail,.zpass=f.pass,.zfail=f.zfail,
+        .func_bf=b.compare,.fail_bf=b.fail,.zpass_bf=b.pass,.zfail_bf=b.zfail));
+    s.reg(GRAS_SU_STENCIL_CNTL(A6XX,.stencil_enable=en));
+    s.reg(A6XX_RB_STENCIL_REF_CNTL(.ref=ds.stencil_ref&255u,.bfref=(ds.stencil_ref>>8)&255u));
+    s.reg(A6XX_RB_STENCIL_MASK(.mask=mask&255u,.bfmask=(mask>>8)&255u));
+    s.reg(A6XX_RB_STENCIL_WRITE_MASK(.wrmask=f.write,.bfwrmask=b.write));
+}
+
+void unbind_s8(Stream &s){
+    // Follow the final depth flush even if the pass ended in a barrier.
+    s.reg(A6XX_RB_STENCIL_CNTL());
+    s.reg(GRAS_SU_STENCIL_CNTL(A6XX));
+    s.reg(RB_STENCIL_BUFFER_INFO(A6XX));
+    s.address(REG_A6XX_RB_STENCIL_BUFFER_BASE,0);
+    s.reg(RB_DEPTH_BUFFER_INFO(A6XX,.depth_format=DEPTH6_NONE));
+    s.reg(GRAS_SU_DEPTH_BUFFER_INFO(A6XX,.depth_format=DEPTH6_NONE));
+    s.address(REG_A6XX_RB_DEPTH_BUFFER_BASE,0);
+}
+
 // D32F, 4 bytes/texel, non-compressed Gen6 TILE6_3 only. Never
 // reinterpret a linear IOSurface, UBWC4 or stencil attachment as depth.
 struct Depth {
     uint64_t va=0;
     uint32_t pitch=0,layer=0;
     NmDepthStencilPayload state{};
+    bool s8=false,frontCW=true;
     void bind(Stream &s) const {
         if(!va)return;
+        if(s8){bind_s8(s,state,va,pitch,layer,frontCW);return;}
         constexpr adreno_compare_func compare[]={FUNC_NEVER,FUNC_LESS,FUNC_EQUAL,FUNC_LEQUAL,
                                                 FUNC_GREATER,FUNC_NOTEQUAL,FUNC_GEQUAL,FUNC_ALWAYS};
         s.reg(RB_DEPTH_BUFFER_INFO(A6XX,.depth_format=DEPTH6_32,.tilemode=TILE6_3));
@@ -246,13 +344,211 @@ bool viewport(Stream &s,Frame fb,const NmViewportScissorPayload &v){
     s.reg(GRAS_SC_SCREEN_SCISSOR_BR(A6XX,0,.x=empty?0u:sx-1,.y=empty?0u:sy-1));
     return s.good;
 }
+
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// A680.1 direct compute. The input is a validated command batch, not PM4.
+// Keep all state batch-local and publish nothing on a late failure. See
+// spx_scale.rs for the single-dispatch packet/control-word reference.
+struct Gen6Compute {
+    using Reflection = nm::pm4::NmComputePipelineReflection;
+    Reflection r{};
+    uint64_t code=0, tables[4]{};
+    uint32_t count=0,full=0,half=0,branch=0,dispatches=0;
+    struct Ubo { uint64_t va; uint32_t units; bool set; };
+    Ubo ubos[16]{};
+    // Never reuse shader constants from a different pipeline. Stage-5
+    // immediates and driver params can be updated independently in one CB.
+    std::vector<uint32_t> constants;
+    static bool handles(const NmCommandRecord &cmd) {
+        return cmd.opcode==NM_CMD_BIND_COMPUTE_PIPELINE ||
+               cmd.opcode==NM_CMD_SET_COMPUTE_BINDLESS ||
+               cmd.opcode==NM_CMD_DISPATCH_COMPUTE ||
+               ((cmd.opcode==NM_CMD_SET_GRAPHICS_CONSTANTS ||
+                 cmd.opcode==NM_CMD_SET_SHADER_UBO) && cmd.inline_args[0]==5);
+    }
+
+    template<class Check>
+    const char *encode(Stream &s,const NmCommandRecord &cmd,const uint8_t *payload,
+                       const uint8_t *bytes,const NmCommandBatchHeader &h,
+                       const Check &resource,uint64_t done) {
+        using namespace nm::pm4;
+        const auto *a=cmd.inline_args;
+        // The VA must fit the resource named by this record, even if a
+        // different descriptor in the same slab would cover the request.
+        auto leased=[&](uint64_t va,uint64_t size,unsigned alignment){
+            if(cmd.resource_count!=1||cmd.resource_start>=h.resource_count||
+               !resource(va,size,alignment))return false;
+            NmResourceDescriptor d{};
+            std::memcpy(&d,bytes+h.resources_offset+size_t(cmd.resource_start)*sizeof(d),sizeof(d));
+            return d.layout==NM_LAYOUT_LINEAR && (d.visibility.gpu_access_mask&1u) &&
+                   va>=d.gpu_addr.va && size<=d.gpu_addr.size_bytes &&
+                   va-d.gpu_addr.va<=d.gpu_addr.size_bytes-size;
+        };
+        if(cmd.opcode==NM_CMD_BIND_COMPUTE_PIPELINE){
+            if(cmd.payload_bytes!=sizeof(r)||a[1]>spx680::MaxConst||
+               a[2]>63||a[3]>63||a[4]>63||!(a[2]||a[3]))return "CS bind";
+            std::memcpy(&r,payload,sizeof(r));
+            // Z-first and tiled order are scheduling preferences on newer
+            // chips. No WGE tile fields, LPAC, or early preamble on SQ2.
+            if(!r.instrlen || r.instrlen>spx680::MaxBlocks ||
+               !leased(a[0],128ull*r.instrlen,128))return "CS code range";
+            if(r.shared_size_bytes>32768||r.threadsize_mode>1||r.ntex_nsamp_nuav||
+               (r.flags&~0x3feu)||r.linear_local_id_regid!=Invalid||
+               (r.wgid_constid!=Invalid && (r.wgid_constid<0xc0u || r.wgid_constid>=0xe0u))||r.local_id_regid>Invalid||
+               r.wgsize_constid!=Invalid||r.wgoffset_constid!=Invalid)
+                return "CS reflection";
+            const spx680::Scratch scratch{r.pvtmem_va,r.pvtmem_size_per_item,
+                r.pvtmem_total_size,bool(r.pvtmem_size_per_item && (r.flags&NM_CS_REFLECT_PVT_PER_WAVE))};
+            if(r.pvtmem_hw_stack_size||r.pvtmem_stack_offset!=scratch.perSP||
+               !scratch.check(resource))return "CS private allocation";
+            if(scratch.va && scratch.va<a[0]+128ull*r.instrlen &&
+               a[0]<scratch.va+uint64_t(scratch.perSP)*spx680::SPs)
+                return "CS code scratch alias";
+            code=a[0];count=lo(a[1]);full=lo(a[2]);half=lo(a[3]);branch=lo(a[4]);
+            constants.clear();
+            std::memset(ubos,0,sizeof(ubos));
+            // Bindless pool slots persist across compatible pipeline binds,
+            // as permitted by the frontend's descriptor caching contract.
+            return nullptr;
+        }
+        if(cmd.opcode==NM_CMD_SET_COMPUTE_BINDLESS){
+            if(cmd.payload_bytes||a[0]>=std::size(tables)||a[3]||a[4]||
+               !a[2]||(a[2]&63)||!leased(a[1],a[2],64))return "CS descriptor lease";
+            tables[a[0]]=a[1];
+            return nullptr;
+        }
+        if(!code)return "CS missing pipeline";
+        if(cmd.opcode==NM_CMD_SET_SHADER_UBO){
+            if(cmd.payload_bytes||a[1]>=std::size(ubos)||a[4]||bool(a[2])!=bool(a[3])||
+               a[3]>32767u*16u)return "CS UBO";
+            const uint32_t units=lo(a[3]+15)/16;
+            if(units?!leased(a[2],uint64_t(units)*16,16):cmd.resource_count!=0)
+                return "CS UBO lease";
+            ubos[a[1]]={a[2],units,true};
+            return nullptr;
+        }
+        auto upload=[&](uint64_t off){
+            if(!cmd.payload_bytes||off>=count||cmd.payload_bytes>(count-off)*16u)return false;
+            const size_t n=(cmd.payload_bytes+15u)/16u;
+            if(constants.size()<(off+n)*4u)constants.resize((off+n)*4u);
+            auto *dst=constants.data()+off*4u;
+            std::memset(dst,0,n*16u);
+            std::memcpy(dst,payload,cmd.payload_bytes);
+            return true;
+        };
+        if(cmd.opcode==NM_CMD_SET_GRAPHICS_CONSTANTS){
+            if(cmd.resource_count||a[2]||a[3]||a[4]||!upload(a[1]))return "CS direct constants";
+            return nullptr;
+        }
+        if(cmd.opcode!=NM_CMD_DISPATCH_COMPUTE)return "CS opcode";
+        // DispatchCompute normally refers to the previously bound slice.
+        // Legacy pool-only dispatch records do not carry a subrange size.
+        if(cmd.resource_count||a[4]||((r.flags&0x1eu)&&!tables[0]))return "CS primary table";
+        const uint32_t groups[]={lo(a[0]),hi(a[0]),lo(a[1])};
+        const uint32_t local[]={lo(a[2]),hi(a[2]),lo(a[3])};
+        const uint32_t last[]={hi(a[1])&65535u,hi(a[1])>>16,hi(a[3])};
+        // A6xx gen2 does not have NDRANGE_7. Rounding a partial tail up
+        // could run extra threads outside the destination texture.
+        if(local[2]>64||hi(a[3])>65535)return "CS dimensions";
+        uint64_t lanes=1,invocations=1;
+        for(unsigned k=0;k<3;++k){
+            if(!local[k]||local[k]>1024||!groups[k]||groups[k]>65535||
+               (last[k]&&last[k]!=local[k]))return "CS grid or partial tail";
+            lanes*=local[k];invocations*=uint64_t(local[k])*groups[k];
+            if(lanes>1024||invocations>(1ull<<26))return "CS grid budget";
+        }
+        if(cmd.payload_bytes&&!upload(0))return "CS push constants";
+        emit(s,groups,local,done);
+        ++dispatches;
+        return nullptr;
+    }
+
+    void emit(Stream &s,const uint32_t (&g)[3],const uint32_t (&l)[3],uint64_t done) const {
+        using namespace nm::pm4;
+        const auto wave=r.threadsize_mode?THREAD128:THREAD64;
+        const unsigned rounded=(count+3u)&~3u;
+        const auto mode=rounded>256?CONSTLEN_512:rounded>192?CONSTLEN_256:
+                        rounded>128?CONSTLEN_192:CONSTLEN_128;
+        const unsigned shared=r.shared_size_bytes<=2048?1:(r.shared_size_bytes-1)/1024;
+        s.cmd(CP_WAIT_FOR_IDLE,{});
+        s.reg(A6XX_SP_MODE_CNTL(.constant_demotion_enable=true,.isammode=ISAMMODE_GL));
+        s.reg(SP_UPDATE_CNTL(A6XX,.cs_state=true,.cs_uav=true));
+        s.reg(SP_CS_CONST_CONFIG(A6XX,.constlen=rounded,.enabled=true));
+        s.reg(A6XX_SP_CS_CONFIG(.bindless_tex=bool(r.flags&NM_CS_REFLECT_BINDLESS_TEX),
+            .bindless_samp=bool(r.flags&NM_CS_REFLECT_BINDLESS_SAMP),
+            .bindless_uav=bool(r.flags&NM_CS_REFLECT_BINDLESS_UAV),
+            .bindless_ubo=bool(r.flags&NM_CS_REFLECT_BINDLESS_UBO),.enabled=true));
+        s.reg(A6XX_SP_CS_INSTR_SIZE(r.instrlen));
+        s.reg(A6XX_SP_CS_CNTL_0(.halfregfootprint=half,.fullregfootprint=full,
+            .branchstack=branch,.threadsize=wave,
+            .computerrmodeen=bool(r.flags&NM_CS_REFLECT_ROUND_ROBIN),.mergedregs=true));
+        s.reg(A6XX_SP_CS_CNTL_1(.shared_size=shared,.constantrammode=mode));
+        s.reg(A6XX_SP_CS_BOOLEAN_CF_MASK());
+        s.reg(A6XX_SP_CS_PROGRAM_COUNTER_OFFSET());
+        s.address(REG_A6XX_SP_CS_BASE,code);
+        s.reg(A6XX_SP_CS_PVT_MEM_PARAM(.memsizeperitem=r.pvtmem_size_per_item));
+        s.address(REG_A6XX_SP_CS_PVT_MEM_BASE,r.pvtmem_va);
+        s.reg(A6XX_SP_CS_PVT_MEM_SIZE(.totalpvtmemsize=r.pvtmem_total_size,
+              .perwavememlayout=bool(r.pvtmem_size_per_item&&(r.flags&NM_CS_REFLECT_PVT_PER_WAVE))));
+        s.reg(A6XX_SP_CS_PVT_MEM_STACK_OFFSET(.offset=r.pvtmem_total_size));
+        s.reg(SP_CS_CONST_CONFIG_0(A6XX,.wgidconstid=r.wgid_constid,.wgsizeconstid=Invalid,
+            .wgoffsetconstid=Invalid,.localidregid=r.local_id_regid));
+        s.reg(SP_CS_WGE_CNTL(A6XX,.linearlocalidregid=Invalid,.threadsize=wave));
+        uint32_t dirty=0;
+        for(unsigned i=0;i<std::size(tables);++i){
+            if(!tables[i])continue;
+            const uint64_t desc=tables[i]|3ull;
+            s.address(REG_A6XX_SP_CS_BINDLESS_BASE(i),desc);
+            s.address(REG_A6XX_HLSQ_CS_BINDLESS_BASE(i),desc);
+            dirty|=1u<<i;
+        }
+        if(dirty)s.reg(SP_UPDATE_CNTL(A6XX,.cs_bindless=dirty));
+        const auto load=CP_LOAD_STATE6_0(.state_type=ST6_SHADER,.state_src=SS6_INDIRECT,
+            .state_block=SB6_CS_SHADER,.num_unit=std::min(r.instrlen,spx680::InstructionCache));
+        s.cmd(CP_LOAD_STATE6_FRAG,{lo(load.value),lo(code),hi(code)});
+        for(unsigned i=0;i<std::size(ubos);++i){
+            const auto &u=ubos[i];if(!u.set)continue;
+            const auto state=CP_LOAD_STATE6_0(.dst_off=i,.state_type=ST6_UBO,
+                .state_src=SS6_DIRECT,.state_block=SB6_CS_SHADER,.num_unit=1);
+            s.cmd(CP_LOAD_STATE6_FRAG,{lo(state.value),0,0,A6XX_UBO_0_BASE_LO(lo(u.va)),
+                A6XX_UBO_1_BASE_HI(hi(u.va))|A6XX_UBO_1_SIZE(u.units)});
+        }
+        if(!constants.empty()){
+            const auto n=uint32_t(constants.size());
+            const auto state=CP_LOAD_STATE6_0(.state_type=ST6_CONSTANTS,.state_src=SS6_DIRECT,
+                .state_block=SB6_CS_SHADER,.num_unit=n/4u);
+            s.word(pm4_pkt7_hdr(CP_LOAD_STATE6_FRAG,n+3));
+            s.word(lo(state.value));s.word(0);s.word(0);
+            for(uint32_t w:constants)s.word(w);
+        }
+        s.cmd(CP_SET_MARKER,{RM6_COMPUTE});
+        s.reg(SP_CS_NDRANGE_0(A6XX,.kerneldim=3,.localsizex=l[0]-1,
+             .localsizey=l[1]-1,.localsizez=l[2]-1));
+        s.reg(SP_CS_NDRANGE_1(A6XX,.globalsize_x=g[0]*l[0]));
+        s.reg(SP_CS_NDRANGE_2(A6XX,.globaloff_x=0));
+        s.reg(SP_CS_NDRANGE_3(A6XX,.globalsize_y=g[1]*l[1]));
+        s.reg(SP_CS_NDRANGE_4(A6XX,.globaloff_y=0));
+        s.reg(SP_CS_NDRANGE_5(A6XX,.globalsize_z=g[2]*l[2]));
+        s.reg(SP_CS_NDRANGE_6(A6XX,.globaloff_z=0));
+        s.reg(SP_CS_KERNEL_GROUP_X(A6XX,.dword=g[0]));
+        s.reg(SP_CS_KERNEL_GROUP_Y(A6XX,.dword=g[1]));
+        s.reg(SP_CS_KERNEL_GROUP_Z(A6XX,.dword=g[2]));
+        s.cmd(CP_EXEC_CS,{0,g[0],g[1],g[2]});
+        // SQ2 compute writes go through UCHE, not CCU color/depth. Drain
+        // before invalidating, including on back-to-back dispatches.
+        s.cmd(CP_WAIT_FOR_IDLE,{});
+        s.cmd(CP_EVENT_WRITE,{CACHE_FLUSH_TS,lo(done),hi(done),0x6805c000u+dispatches});
+        s.cmd(CP_WAIT_FOR_IDLE,{});s.cmd(CP_WAIT_MEM_WRITES,{});s.cmd(CP_WAIT_FOR_ME,{});
+        invalidate(s);
+    }
+};
 } // namespace
 
 namespace nm::pm4 {
 NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                        const IbLimits &limits,SegmentedBatch &out) {
     out={};
-    uint32_t ci=0,op=0,format=0,mode=0,layout=0;
+    uint32_t ci=0,op=0,format=0,mode=0,layout=0,cc=0,sc=0,cw=0,ch=0,st=0;
     auto deny=[&](const char *reason){
         std::fprintf(stderr,"SPX Gen6 unsupported: %s\n",reason);
 #if defined(__APPLE__) && defined(NM_SPX_GEN6)
@@ -260,10 +556,10 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         // without exposing buffer contents, pointers, or render data.
         static std::atomic<unsigned> reports{0};
         if(reports.fetch_add(1,std::memory_order_relaxed)<24)
-            os_log_error(OS_LOG_DEFAULT,"SPX Gen6 refused %{public}s ci=%u op=%u fmt=%u layout=%u mode=%u cmds=%u fences=%u",
-                         reason,ci,op,format,layout,mode,h.command_count,h.fence_count);
+            os_log_error(OS_LOG_DEFAULT,"SPX Gen6 refused %{public}s ci=%u op=%u fmt=%u layout=%u mode=%u cc=%u sc=%u w=%u h=%u st=%u cmds=%u fences=%u",
+                         reason,ci,op,format,layout,mode,cc,sc,cw,ch,st,h.command_count,h.fence_count);
 #else
-        (void)ci;(void)op;(void)format;(void)layout;(void)mode;
+        (void)ci;(void)op;(void)format;(void)layout;(void)mode;(void)cc;(void)sc;(void)cw;(void)ch;(void)st;
 #endif
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     };
@@ -295,6 +591,7 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
     Pipeline p{};
     uint64_t rt=0,vs=0,fs=0,table[2]={},tableBytes[2]={};
     uint32_t draws=0,passes=0,copies=0,clears=0,blends=0,tex=0;
+    Gen6Compute cs{};
     bool active=false,dirty=false,haveViewport=false;
     NmViewportScissorPayload view{};
     struct Constant { unsigned stage,off,n; const uint8_t *data; uint32_t size; uint64_t va; };
@@ -407,6 +704,10 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                 return deny("copy mapping");
             continue;
         }
+        if(!active && cs.handles(cmd)){
+            if(const char *why=cs.encode(s,cmd,payload,bytes,h,resource,done))return deny(why);
+            continue;
+        }
         if(!active && cmd.opcode!=NM_CMD_BEGIN_PASS)return deny("pass boundaries");
         switch(cmd.opcode){
         case NM_CMD_BEGIN_PASS:{
@@ -416,18 +717,62 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             ++passes;
             const auto &c=rp.colors[0];
             format=c.pixel_format;layout=c.layout;mode=rp.render_mode;
+            cc=rp.color_count;sc=rp.sample_count;cw=c.width;ch=c.height;st=c.stride_bytes;
             if(log)std::fprintf(stderr,"SPX RT %ux%u pitch=%u fmt=%u layout=%u mode=%u load=%u store=%u samples=%u\n",
                 rp.render_width,rp.render_height,c.stride_bytes,c.pixel_format,c.layout,rp.render_mode,c.load_action,c.store_action,rp.sample_count);
             const uint64_t extent=uint64_t(c.stride_bytes)*c.height;
-            if(rp.color_count!=1||rp.has_depth_stencil>1||rp.render_mode!=NM_RENDER_MODE_SYSMEM||
-               !rp.render_width||!rp.render_height||rp.sample_count!=1||!color_format(c.pixel_format)||
-               c.layout!=NM_LAYOUT_LINEAR||c.width<rp.render_width||c.height<rp.render_height||
-               c.width>MaxPixels||c.height>MaxPixels||c.stride_bytes<c.width*render_format(c.pixel_format).bytes||c.stride_bytes%64||
-               c.stride_bytes>65536||extent>c.size_bytes||c.load_action>NM_LOAD_ACTION_CLEAR||
-               c.store_action>NM_STORE_ACTION_STORE||!resource(c.va,extent,64,true))return deny("linear attachment");
+            if(rp.color_count!=1||rp.has_depth_stencil>1)return deny("color count");
+            if(rp.render_mode!=NM_RENDER_MODE_SYSMEM)return deny("render mode");
+            if(rp.sample_count!=1)return deny("sample count");
+            if(!color_format(c.pixel_format))return deny("color format");
+            if(c.layout!=NM_LAYOUT_LINEAR)return deny("color layout");
+            if(!rp.render_width||!rp.render_height||c.width<rp.render_width||c.height<rp.render_height||c.width>MaxPixels||c.height>MaxPixels)return deny("color dims");
+            if(c.stride_bytes<c.width*render_format(c.pixel_format).bytes||c.stride_bytes%64||c.stride_bytes>65536)return deny("color stride");
+            if(extent>c.size_bytes)return deny("color extent");
+            if(c.load_action>NM_LOAD_ACTION_CLEAR||c.store_action>NM_STORE_ACTION_STORE)return deny("color actions");
+            if(!resource(c.va,extent,64,true))return deny("color lease");
             fb={rp.render_width,rp.render_height,c.stride_bytes,c.pixel_format};
             depth={};vertex={};
-            if(rp.has_depth_stencil){
+            if(rp.has_depth_stencil && rp.depth_stencil.pixel_format==NM_FMT_STENCIL8){
+                const auto &z=rp.depth_stencil;
+                // The frontend puts the stencil LOAD/STORE in flags, not
+                // in the unused depth actions. Reject other plane metadata.
+                if(z.layout!=NM_LAYOUT_TILED_6_3||z.sample_count!=1||
+                   z.width<fb.width||z.height<fb.height||z.width>MaxPixels||z.height>MaxPixels||
+                   z.stride_bytes<z.width||z.stride_bytes>16384||z.stride_bytes%128||
+                   (z.flags && (!(z.flags&NM_ATT_FLAG_HAS_STENCIL_ACTIONS)||(z.flags&~31u)))||
+                   z.load_action>NM_LOAD_ACTION_CLEAR||z.store_action>NM_STORE_ACTION_STORE)
+                    return deny("S8 layout");
+                const unsigned load=z.flags?(z.flags>>NM_ATT_FLAG_STENCIL_LOAD_SHIFT)&NM_ATT_FLAG_STENCIL_LOAD_MASK:z.load_action;
+                const unsigned store=z.flags?(z.flags>>NM_ATT_FLAG_STENCIL_STORE_SHIFT)&NM_ATT_FLAG_STENCIL_STORE_MASK:z.store_action;
+                if(load>NM_LOAD_ACTION_CLEAR||store>NM_STORE_ACTION_STORE)return deny("S8 actions");
+                // FDL6 cpp=1: 128B pitch, 32 rows/tile group, 4K base.
+                const uint32_t layer=z.stride_bytes*((z.height+31u)&~31u);
+                if((z.array_pitch_bytes && z.array_pitch_bytes!=layer)||layer>z.size_bytes||
+                   !resource(z.va,layer,4096,true,NM_LAYOUT_TILED_6_3)||
+                   !resource(z.va,layer,4096,false,NM_LAYOUT_TILED_6_3)||
+                   (z.va<c.va+extent && c.va<z.va+layer))return deny("S8 extent");
+                // Require the same lease for reads and writes. A nearby
+                // D32 plane or a separate view cannot authorize S8 access.
+                bool mapped=false;
+                for(uint32_t j=0;j<h.resource_count;++j){
+                    NmResourceDescriptor d{};
+                    std::memcpy(&d,bytes+h.resources_offset+size_t(j)*sizeof(d),sizeof(d));
+                    if(d.gpu_addr.va==z.va&&d.gpu_addr.size_bytes>=layer&&
+                       d.layout==NM_LAYOUT_TILED_6_3&&d.pixel_format==NM_FMT_STENCIL8&&
+                       d.width==z.width&&d.height==z.height&&d.stride_bytes==z.stride_bytes&&
+                       (d.visibility.gpu_access_mask&3u)==3u){mapped=true;break;}
+                }
+                if(!mapped)return deny("S8 lease");
+                depth.va=z.va;depth.pitch=z.stride_bytes;depth.layer=layer;depth.s8=true;
+                if(load==NM_LOAD_ACTION_CLEAR){
+                    if(!clear_s8(s,fb,z.va,z.stride_bytes,done,rp.stencil_clear_value))
+                        return deny("S8 clear");
+                    ++clears;
+                }else if(load==NM_LOAD_ACTION_LOAD){
+                    s.cmd(CP_EVENT_WRITE,{0x18});s.cmd(CP_WAIT_FOR_IDLE,{});
+                }
+            }else if(rp.has_depth_stencil){
                 const auto &z=rp.depth_stencil;
                 if(log)std::fprintf(stderr,"Gen6 depth %ux%u pitch=%u fmt=%u layout=%u load=%u store=%u size=%llu\n",
                       z.width,z.height,z.stride_bytes,z.pixel_format,z.layout,z.load_action,z.store_action,
@@ -473,6 +818,11 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             // vertex layout over a new bufferless/vertex-ID shader.
             p={};vertex={};constants.clear();
             if(!set_pipeline(p,rp,l))return deny("shader or blend");
+            if(depth.s8){
+                if(rp.front_facing_cw>1||l.fs_stencilref_regid!=Invalid)
+                    return deny("S8 winding or shader reference");
+                depth.frontCW=rp.front_facing_cw!=0;
+            }
             if(!resource(rp.vs_va,128ull*p.vs_blocks,128)||!resource(rp.fs_va,128ull*p.ps_blocks,128))
                 return deny("shader allocation");
             if(cmd.payload_bytes>offset+sizeof(l)){
@@ -541,6 +891,16 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         case NM_CMD_SET_VIEWPORT_SCISSOR:
             if(!get(view) || !viewport(s,fb,view))return deny("viewport");
             haveViewport=true;break;
+        case NM_CMD_SET_DEPTH_BIAS:{
+            // A winding-only change rides the dynamic depth-bias record.
+            constexpr uint64_t allowed=NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE|
+                NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE|NM_DEPTH_BIAS_FLAG_FRONT_CW;
+            if(cmd.payload_bytes||a[0]||a[1]||a[3]||a[4]||
+               !(a[2]&NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE)||(a[2]&~allowed))
+                return deny("dynamic raster state");
+            depth.frontCW=(a[2]&NM_DEPTH_BIAS_FLAG_FRONT_CW)!=0;
+            break;
+        }
         case NM_CMD_SET_DEPTH_STENCIL_STATE:{
             NmDepthStencilPayload ds{};
             if(!get(ds)||ds.depth_compare_func>7||ds.depth_test_enable>1||ds.depth_write_enable>1)
@@ -549,8 +909,10 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                 ds.depth_test_enable,ds.depth_write_enable,ds.depth_compare_func,ds.stencil_enable,unsigned(depth.va!=0));
             // Match the upstream Metal emitter: ignore default stencil state
             // if there is no stencil plane. Never touch an unbound attachment.
-            ds.stencil_enable=0;
-            if(!depth.va)ds.depth_test_enable=ds.depth_write_enable=0;
+            if(depth.s8){
+                if(!valid_s8_state(ds))return deny("S8 state");
+            }else ds.stencil_enable=0;
+            if(!depth.va||depth.s8)ds.depth_test_enable=ds.depth_write_enable=0;
             depth.state=ds;
             break;
         }
@@ -633,6 +995,7 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         }
         case NM_CMD_END_PASS:
             if(dirty){depth.flush(s,done);flush_color(s,done);}
+            if(depth.s8)unbind_s8(s);
             s.cmd(CP_SET_VISIBILITY_OVERRIDE,{0});
             s.cmd(CP_SET_DRAW_STATE,{lo(CP_SET_DRAW_STATE__0(0,.disable_all_groups=true).value),0,0});
             active=false;dirty=false;break;
@@ -640,10 +1003,14 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         }
     }
     if(!s.good)return NM_EMIT_ERR_OUT_OF_CAPACITY;
-    if(active || !(draws||copies||clears))return deny("incomplete batch");
+    if(active || !(draws||copies||clears||cs.dispatches))return deny("incomplete batch");
     storage.resize(s.n);out.words.swap(storage);
     NmIbSegmentDesc seg{};
     seg.word_count=uint32_t(s.n);seg.flags=passes?NM_IB_SEG_CONTAINS_RENDER_PASS:NM_IB_SEG_CONTAINS_BLIT;
+    if(cs.dispatches){
+        if(!copies)seg.flags&=~NM_IB_SEG_CONTAINS_BLIT;
+        seg.flags|=NM_IB_SEG_CONTAINS_COMPUTE|NM_IB_SEG_HAS_POST_BARRIER;
+    }
     out.segments.push_back(seg);
     if(log)std::fprintf(stderr,"SPX Gen6 passes=%u draws=%u blended=%u fs_tables=%u copies=%u clears=%u words=%zu\n",
                         passes,draws,blends,tex,copies,clears,s.n);

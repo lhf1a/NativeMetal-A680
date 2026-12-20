@@ -57,6 +57,174 @@ int main(){
         auto st=nm_command_batch_validate_opts(ptr,sizeof(w),1,0);
         if(st!=NM_EMIT_OK)return st;
         return nm::pm4::emit_gen6(ptr,w.h,l,out);};
+    // Synthetic 13-command compute CB with two dispatches. The GPR,
+    // bindless mirror and preload words match the fixed SQ2 CS probe.
+    {
+        const auto saved=w;
+        using R=nm::pm4::NmComputePipelineReflection;
+        R refl{};
+        refl.instrlen=1;refl.threadsize_mode=1;refl.flags=nm::pm4::NM_CS_REFLECT_BINDLESS_UAV;
+        refl.local_id_regid=0;refl.wgid_constid=0xc0;
+        refl.wgsize_constid=refl.wgoffset_constid=refl.linear_local_id_regid=0xfc;
+        for(auto &record:w.c)record={};
+        h.command_count=13;h.commands_bytes=13*sizeof(w.c[0]);
+        auto *data=reinterpret_cast<uint8_t *>(&w)+h.payload_offset;
+        uint32_t dp[16]={1,1,1,3,64,1,1,128,64,1,1,7};
+        const uint32_t imm[16]={0x40000000u};
+        static_assert(sizeof(w.pd)>=sizeof(R)+3*sizeof(dp));
+        std::memcpy(data+sizeof(R),dp,sizeof(dp));
+        std::memcpy(data+sizeof(R)+64,imm,sizeof(imm));
+        dp[0]=2;dp[4]=128;
+        std::memcpy(data+sizeof(R)+128,dp,sizeof(dp));
+        auto &bind=w.c[0];
+        bind.opcode=NM_CMD_BIND_COMPUTE_PIPELINE;bind.payload_bytes=sizeof(R);
+        bind.inline_args[0]=vs;bind.inline_args[1]=8;bind.inline_args[2]=2;
+        bind.resource_start=1;bind.resource_count=1;
+        auto table=[&](unsigned ci,unsigned slot,uint64_t off){
+            auto &op=w.c[ci];op.opcode=NM_CMD_SET_COMPUTE_BINDLESS;
+            op.inline_args[0]=slot;op.inline_args[1]=desc+off;op.inline_args[2]=128;
+            op.resource_start=3;op.resource_count=1;
+        };
+        table(1,0,0);table(2,2,256);table(3,3,512);
+        auto constant=[&](unsigned ci,unsigned offset,unsigned src){
+            auto &op=w.c[ci];op.opcode=NM_CMD_SET_GRAPHICS_CONSTANTS;
+            op.inline_args[0]=5;op.inline_args[1]=offset;
+            op.payload_offset=sizeof(R)+src;op.payload_bytes=64;
+        };
+        constant(4,0,0);constant(5,4,64);
+        auto &ubo=w.c[6];ubo.opcode=NM_CMD_SET_SHADER_UBO;
+        ubo.inline_args[0]=5;ubo.inline_args[1]=3;ubo.inline_args[2]=fs;ubo.inline_args[3]=64;
+        ubo.resource_start=2;ubo.resource_count=1;
+        auto &exec=w.c[7];exec.opcode=NM_CMD_DISPATCH_COMPUTE;
+        exec.inline_args[0]=(1ull<<32)|1;exec.inline_args[1]=1;
+        exec.inline_args[2]=(1ull<<32)|64;exec.inline_args[3]=1;
+        w.c[8].opcode=NM_CMD_BARRIER;table(9,0,768);constant(10,0,128);
+        w.c[11].opcode=NM_CMD_SET_SHADER_UBO;w.c[11].inline_args[0]=5;w.c[11].inline_args[1]=3;
+        auto &second=w.c[12];second=exec;second.inline_args[0]=(1ull<<32)|2;
+        auto submit=[&](){std::memcpy(data,&refl,sizeof(R));return run();};
+        const int result=submit();
+        printf("Gen6 direct CS commands=13 dispatches=2 rc=%d words=%zu segments=%zu\n",
+               result,out.words.size(),out.segments.size());
+        if(result!=NM_EMIT_OK)return 87;
+        assert(out.segments.size()==1&&(out.segments[0].flags&NM_IB_SEG_CONTAINS_COMPUTE));
+        assert(!(out.segments[0].flags&(NM_IB_SEG_CONTAINS_RENDER_PASS|NM_IB_SEG_CONTAINS_BLIT)));
+        unsigned executions=0,flushes=0,configs=0,mirror=0,sets=0,preloads=0,params=0,ubos=0;
+        for(size_t j=0;j<out.words.size();){
+            const auto hdr=out.words[j++];
+            assert((hdr>>28)==7||(hdr>>28)==4);
+            unsigned n=(hdr>>28)==7 ? hdr&0x3fffu : hdr&127u;
+            assert(n<=out.words.size()-j);
+            const auto *v=out.words.data()+j;
+            if(hdr==pm4_pkt4_hdr(0xa9b0,1)){assert(v[0]==0x80100100);++configs;}
+            if(hdr==pm4_pkt4_hdr(0xb987,1))assert(v[0]==0x102);
+            if(hdr==pm4_pkt4_hdr(0xb997,1))assert(v[0]==0x00fcfcc0);
+            if(hdr==pm4_pkt4_hdr(0xb998,1))assert(v[0]==0x2fc);
+            if(hdr==pm4_pkt4_hdr(0xb990,1))assert(v[0]==(3u|(63u<<2)));
+            if(hdr==pm4_pkt4_hdr(0xb991,1))assert(v[0]==64u*(executions+1));
+            if(hdr==pm4_pkt4_hdr(0xa9e8,2)||hdr==pm4_pkt4_hdr(0xb9c0,2)){
+                assert(v[0]==(uint32_t(desc)+768u*executions+3u)&&v[1]==1);
+                if(hdr==pm4_pkt4_hdr(0xb9c0,2))++mirror;else ++sets;
+            }
+            if(hdr==pm4_pkt7_hdr(CP_LOAD_STATE6_FRAG,3)){
+                assert(v[0]==0x760000&&v[1]==uint32_t(vs)&&v[2]==1);++preloads;
+            }
+            if(hdr==pm4_pkt7_hdr(CP_LOAD_STATE6_FRAG,35)){
+                assert(v[0]==0x2344000&&v[3]==executions+1&&v[11]==64&&v[19]==0x40000000u);
+                ++params;
+            }
+            if(hdr==pm4_pkt7_hdr(CP_LOAD_STATE6_FRAG,5)){
+                assert((v[0]&0x3fffu)==3);
+                if(!executions)assert(v[3]==uint32_t(fs)&&v[4]==(1u|(4u<<17)));
+                else assert(!v[3]&&!v[4]);
+                ++ubos;
+            }
+            if(hdr==pm4_pkt7_hdr(CP_EXEC_CS,4)){
+                assert(executions==flushes&&!v[0]&&v[1]==executions+1&&v[2]==1&&v[3]==1);
+                ++executions;
+            }
+            if(hdr==pm4_pkt7_hdr(CP_EVENT_WRITE,4)&&v[0]==CACHE_FLUSH_TS){
+                assert(v[1]==uint32_t(l.lrz_scratch_va)&&v[2]==1&&executions==flushes+1);
+                ++flushes;
+            }
+            j+=n;
+        }
+        for(unsigned n:{executions,flushes,configs,sets,mirror,preloads,params,ubos})assert(n==2);
+        auto bad=[&](){assert(submit()!=NM_EMIT_OK&&out.words.empty()&&out.segments.empty());};
+        bind.resource_start=2;bad();bind.resource_start=1;
+        bind.payload_bytes--;bad();bind.payload_bytes++;
+        refl.instrlen=33;bad();refl.instrlen=1;
+        refl.shared_size_bytes=32769;bad();refl.shared_size_bytes=0;
+        refl.wgsize_constid=8;bad();refl.wgsize_constid=0xfc;
+        w.c[1].inline_args[2]=0;bad();w.c[1].inline_args[2]=128;
+        ubo.inline_args[2]=fs+4096-16;bad();ubo.inline_args[2]=fs;
+        w.c[9].inline_args[1]=desc+4096-64;bad();w.c[9].inline_args[1]=desc+768;
+        w.c[10].inline_args[1]=5;bad();w.c[10].inline_args[1]=0;
+        second.inline_args[1]=1|(32ull<<32);bad();second.inline_args[1]=1;
+        second.inline_args[3]=0;bad();second.inline_args[3]=1;
+        second.opcode=NM_CMD_DISPATCH_COMPUTE_INDIRECT;bad();second.opcode=NM_CMD_DISPATCH_COMPUTE;
+        h.resource_count=5;h.resources_bytes=sizeof(w.rs);
+        w.rs[4]=w.rs[0];w.rs[4].token.id=5;
+        w.rs[4].gpu_addr.va=refl.pvtmem_va=0x120000000ull;
+        w.rs[4].gpu_addr.size_bytes=16777216;
+        refl.pvtmem_size_per_item=512;refl.pvtmem_total_size=refl.pvtmem_stack_offset=4194304;
+        refl.flags|=nm::pm4::NM_CS_REFLECT_PVT_PER_WAVE;
+        assert(submit()==NM_EMIT_OK);
+        w.rs[4].gpu_addr.size_bytes--;bad();w.rs[4].gpu_addr.size_bytes++;
+        refl.pvtmem_stack_offset=0;bad();
+        w=saved;
+        puts("Gen6 compute: direct dispatch, constants, UBO unbind, UCHE, private scratch, 14 rejects PASS");
+    }
+    // Metal UI coverage and single-channel blur intermediates. Use the
+    // physical tight pitch (not a BGRA-sized allocation), then break it.
+    {
+        const auto saved=w;
+        int failed=0;
+        struct Target { uint16_t fmt; a6xx_format hw; uint32_t bpp,mask; };
+        for(auto x:std::array<Target,3>{{
+            {NM_FMT_R8_UNORM,FMT6_8_UNORM,1,1},
+            {NM_FMT_R16_FLOAT,FMT6_16_FLOAT,2,1},
+            {NM_FMT_RG16_FLOAT,FMT6_16_16_FLOAT,4,3}}}){
+            w=saved;
+            c.pixel_format=p.mrt0_format=x.fmt;
+            c.load_action=NM_LOAD_ACTION_CLEAR;
+            c.clear_value[0]=std::bit_cast<uint32_t>(0.5f);
+            c.clear_value[1]=std::bit_cast<uint32_t>(-0.25f);
+            c.stride_bytes=Width*x.bpp;
+            c.size_bytes=w.rs[0].gpu_addr.size_bytes=c.stride_bytes*Height;
+            const int rc=run();
+            printf("narrow fmt=%u pitch=%u rc=%d words=%zu segments=%zu\n",
+                   x.fmt,c.stride_bytes,rc,out.words.size(),out.segments.size());
+            if(rc!=NM_EMIT_OK){
+                assert(out.words.empty()&&out.segments.empty());++failed;continue;
+            }
+            assert(out.segments.size()==1);
+            bool clear=false,mrt=false,control=false,draw=false;
+            for(size_t j=0;j<out.words.size();){
+                auto hdr=out.words[j++];
+                unsigned n=(hdr>>28)==7?hdr&0x3fff:hdr&127;
+                assert(n<=out.words.size()-j);
+                if(hdr==pm4_pkt4_hdr(REG_A6XX_RB_A2D_CLEAR_COLOR_DW0,4)){
+                    assert(out.words[j]==(x.bpp==1?128u:0x3800u));
+                    if(x.mask==3)assert(out.words[j+1]==0xb400u);
+                    clear=true;
+                }
+                auto buf=RB_MRT_BUF_INFO(A6XX,0,.color_format=x.hw,.color_tile_mode=TILE6_LINEAR,.color_swap=WZYX);
+                if(hdr==pm4_pkt4_hdr(buf.reg,1)&&out.words[j]==lo(buf.value))mrt=true;
+                auto ctrl=A6XX_RB_MRT_CONTROL(0,.component_enable=x.mask);
+                if(hdr==pm4_pkt4_hdr(ctrl.reg,1)&&out.words[j]==lo(ctrl.value))control=true;
+                if(hdr==pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3))draw=clear&&mrt&&control;
+                j+=n;
+            }
+            assert(draw);
+            --c.size_bytes;assert(run()!=NM_EMIT_OK&&out.words.empty());++c.size_bytes;
+            c.stride_bytes-=64;assert(run()!=NM_EMIT_OK&&out.words.empty());
+            c.stride_bytes+=64;c.layout=NM_LAYOUT_UBWC_4;
+            assert(run()!=NM_EMIT_OK&&out.words.empty()&&out.segments.empty());
+        }
+        w=saved;
+        if(failed)return 83;
+        puts("Gen6 narrow RT clear + draw, 9 invalid extents/layouts rejected PASS");
+    }
     // WindowServer batch topology, not a pixel replay. Keep the same BO
     // leases and vary the number of passes and draws independently.
     {
@@ -197,6 +365,99 @@ int main(){
     auto ok=run();if(ok!=NM_EMIT_OK)std::fprintf(stderr,"positive control status=%d\n",int(ok));
     assert(ok==NM_EMIT_OK&&out.words.size()==494&&out.segments.size()==1);
     auto reject=[&](){assert(run()!=NM_EMIT_OK);assert(out.words.empty() && out.segments.empty());};
+    // Standalone Stencil8 as used by the Metal notification compositor.
+    // Reuse the vertex payload area as storage for two fixed-function
+    // state changes. No device pointers or real GPU accesses are used.
+    {
+        const auto saved=w;
+        auto &z=rp.depth_stencil;
+        rp.has_depth_stencil=1;rp.stencil_clear_value=0x37;
+        rp.render_width=31;rp.render_height=29;
+        z.pixel_format=NM_FMT_STENCIL8;z.layout=NM_LAYOUT_TILED_6_3;
+        z.width=127;z.height=61;z.stride_bytes=128;
+        z.array_pitch_bytes=8192;z.size_bytes=8192;z.va=0x100200000;z.sample_count=1;
+        auto flags=[](unsigned action){
+            return NM_ATT_FLAG_HAS_STENCIL_ACTIONS|(action<<NM_ATT_FLAG_STENCIL_LOAD_SHIFT)|
+                   (NM_STORE_ACTION_STORE<<NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+        };
+        z.flags=flags(NM_LOAD_ACTION_CLEAR);
+        auto &r=w.rs[4];r=w.rs[0];r.token.id=5;r.layout=z.layout;r.pixel_format=z.pixel_format;
+        r.width=z.width;r.height=z.height;r.stride_bytes=z.stride_bytes;
+        r.gpu_addr.va=z.va;r.gpu_addr.size_bytes=z.size_bytes;
+        h.resource_count=5;h.resources_bytes=sizeof(w.rs);
+        w.pd.link.fs_stencilref_regid=Invalid;p.front_facing_cw=1;
+        NmDepthStencilPayload ds{};
+        ds.stencil_enable=1;ds.stencil_ref=0xb43c;ds.stencil_read_write_mask=0x3ca50ff0;
+        ds.stencil_front_word=(1u<<16)|NM_COMPARE_ALWAYS|(2u<<8);
+        ds.stencil_back_word=0;
+        auto state=[&](unsigned i,const NmDepthStencilPayload &v){
+            const unsigned off=(i==3?0:sizeof(v));
+            static_assert(sizeof(w.vb)>=2*sizeof(v));
+            auto *dst=reinterpret_cast<uint8_t*>(&w.vb);
+            std::memcpy(dst+off,&v,sizeof(v));
+            auto &cmd=w.c[i];cmd={};cmd.opcode=NM_CMD_SET_DEPTH_STENCIL_STATE;
+            cmd.payload_offset=uint32_t(offsetof(TestWire,vb)-offsetof(TestWire,pd))+off;
+            cmd.payload_bytes=sizeof(v);
+        };
+        w.c[7]=w.c[4];w.c[4]=w.c[6]=w.c[3];state(3,ds);
+        auto read=ds;read.stencil_front_word=(1u<<16)|NM_COMPARE_EQUAL;
+        read.stencil_back_word=(1u<<16)|NM_COMPARE_NOT_EQUAL|(1u<<4)|(3u<<8)|(4u<<12);
+        state(5,read);h.command_count=8;h.commands_bytes=8*sizeof(w.c[0]);
+        const auto rc=run();
+        std::printf("Standalone S8 clear, replace, compare rc=%d words=%zu segments=%zu\n",
+                    int(rc),out.words.size(),out.segments.size());
+        if(rc!=NM_EMIT_OK)return 82;
+        unsigned clears=0,drawsS8=0;bool enabled=false,bound=false,cw=false;
+        uint32_t ctl=0,ref=0,rm=0,wm=0,depthCtl=0,late=0;
+        for(size_t j=0;j<out.words.size();){
+            const uint32_t op=out.words[j++];
+            const unsigned n=(op>>28)==7?op&0x3fffu:op&127u;
+            assert(n<=out.words.size()-j);
+            auto reg=[&](unsigned r){return op==pm4_pkt4_hdr(r,1);};
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_A2D_CLEAR_COLOR_DW0,4)){
+                assert(out.words[j]==0x37 && !out.words[j+1] && !out.words[j+2] && !out.words[j+3]);++clears;
+            }
+            if(reg(RB_STENCIL_BUFFER_INFO(A6XX).reg))bound=out.words[j]==1;
+            if(reg(GRAS_SU_STENCIL_CNTL(A6XX).reg))enabled=out.words[j]==1;
+            if(reg(GRAS_SU_CNTL(A6XX).reg))cw=out.words[j]==lo(GRAS_SU_CNTL(A6XX,.front_cw=true,.linehalfwidth=0.5f).value);
+            if(reg(REG_A6XX_RB_STENCIL_CNTL))ctl=out.words[j];
+            if(reg(REG_A6XX_RB_STENCIL_REF_CNTL))ref=out.words[j];
+            if(reg(REG_A6XX_RB_STENCIL_MASK))rm=out.words[j];
+            if(reg(REG_A6XX_RB_STENCIL_WRITE_MASK))wm=out.words[j];
+            if(reg(REG_A6XX_RB_DEPTH_CNTL))depthCtl=out.words[j];
+            if(reg(REG_A6XX_RB_DEPTH_PLANE_CNTL))late=out.words[j];
+            if(op==pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3)){
+                assert(enabled&&bound&&cw&&depthCtl==0);
+                assert(late==lo(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode=A6XX_LATE_Z).value));
+                assert(rm==0x0ff0&&ref==0xb43c&&(ctl&7)==7);
+                if(!drawsS8)assert(wm==0xa5&&((ctl>>8)&7)==7&&((ctl>>14)&7)==2&&
+                                   (ctl>>20)==7);
+                else assert(wm==0x3ca5&&((ctl>>8)&7)==2&&((ctl>>20)&7)==5&&
+                            ((ctl>>23)&7)==1&&((ctl>>26)&7)==3&&((ctl>>29)&7)==4);
+                ++drawsS8;
+            }
+            j+=n;
+        }
+        assert(drawsS8==2&&clears==1&&!enabled&&!bound&&!ctl);
+        z.flags=flags(NM_LOAD_ACTION_LOAD);assert(run()==NM_EMIT_OK);
+        assert(std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_BLIT,1))==0);
+        z.flags=flags(NM_LOAD_ACTION_CLEAR)|NM_ATT_FLAG_HAS_SEPARATE_STENCIL;reject();
+        z.flags=flags(3);reject();z.flags=flags(NM_LOAD_ACTION_CLEAR);
+        z.layout=NM_LAYOUT_UBWC_4;reject();z.layout=NM_LAYOUT_TILED_6_3;
+        z.stride_bytes=127;reject();z.stride_bytes=128;
+        z.array_pitch_bytes=4096;reject();z.array_pitch_bytes=8192;
+        --z.size_bytes;reject();++z.size_bytes;
+        --r.gpu_addr.size_bytes;reject();++r.gpu_addr.size_bytes;
+        r.visibility.gpu_access_mask=1;reject();r.visibility.gpu_access_mask=3;
+        z.sample_count=2;reject();z.sample_count=1;
+        const auto va=z.va;z.va=r.gpu_addr.va=c.va;reject();z.va=r.gpu_addr.va=va;
+        ds.stencil_front_word|=0x8;state(3,ds);reject();ds.stencil_front_word&=~0x8u;state(3,ds);
+        w.pd.link.fs_stencilref_regid=0;reject();w.pd.link.fs_stencilref_regid=Invalid;
+        w.c[1]=w.c[7];h.command_count=2;h.commands_bytes=2*sizeof(w.c[0]);
+        assert(run()==NM_EMIT_OK&&std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_BLIT,1))==1);
+        w=saved;
+        puts("Gen6 S8: two face controls + independent masks, nil back, LOAD/CLEAR, 12 rejects PASS");
+    }
     // 1,315 is a real large shader size, not a limit: only 64 blocks
     // should be preloaded. FS and VS addresses must remain independent.
     {

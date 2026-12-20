@@ -253,9 +253,13 @@ struct RenderFormat {
     a3xx_color_swap swap;
     unsigned bytes;
     bool srgb;
+    unsigned channels=15;
 };
 constexpr RenderFormat render_format(uint32_t f) {
     switch(f){
+    case NM_FMT_R8_UNORM:return {FMT6_8_UNORM,WZYX,1,false,1};
+    case NM_FMT_R16_FLOAT:return {FMT6_16_FLOAT,WZYX,2,false,1};
+    case NM_FMT_RG16_FLOAT:return {FMT6_16_16_FLOAT,WZYX,4,false,3};
     case NM_FMT_RGBA8_UNORM:return {FMT6_8_8_8_8_UNORM,WZYX,4,false};
     case NM_FMT_BGRA8_UNORM:return {FMT6_8_8_8_8_UNORM,WXYZ,4,false};
     case NM_FMT_RGBA8_UNORM_SRGB:return {FMT6_8_8_8_8_UNORM,WZYX,4,true};
@@ -332,7 +336,7 @@ void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
     s.address(REG_A6XX_RB_MRT_BASE(0),target);
     s.reg(A6XX_RB_MRT_BASE_GMEM(0,.dword=0));
     s.reg(A6XX_SP_PS_MRT_REG(0,.color_format=color.hw));
-    s.reg(A6XX_RB_MRT_CONTROL(0,.color_blend_en=p.blend,.alpha_blend_en=p.blend,.component_enable=p.mask));
+    s.reg(A6XX_RB_MRT_CONTROL(0,.color_blend_en=p.blend,.alpha_blend_en=p.blend,.component_enable=(p.mask&color.channels)));
     s.reg(A6XX_RB_MRT_BLEND_CONTROL(0,.rgb_src_factor=p.src_rgb,.rgb_blend_opcode=p.rgb_op,
         .rgb_dest_factor=p.dst_rgb,.alpha_src_factor=p.src_a,.alpha_blend_opcode=p.a_op,.alpha_dest_factor=p.dst_a));
     for(int i=1;i<8;++i) {
@@ -440,6 +444,11 @@ bool nm_spx_validate_stages(const NmAirCompiledShader *v,const NmAirCompiledShad
     }
     auto deny=[](const char *what){
         if(std::getenv("NM_SPX_TRACE_BATCH"))std::fprintf(stderr,"SPX PSO refusal: %s\n",what);
+#if defined(__APPLE__) && defined(NM_SPX_GEN6)
+        static std::atomic<unsigned> refused{0};
+        if(refused.fetch_add(1,std::memory_order_relaxed)<12)
+            os_log_error(OS_LOG_DEFAULT,"SPX Gen6 stage rejection: %{public}s",what);
+#endif
         return false;
     };
     // Accept by reflected capabilities, not shader names or digests.

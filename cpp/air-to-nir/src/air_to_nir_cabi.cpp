@@ -643,7 +643,7 @@ const char *nm_air_compiler_revision(void) {
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
 #ifdef NM_SPX_SPARSE_RA
-        tag += "-g6ubo2-pvt-live4-r32";
+        tag += "-g6ubo2-pvt-live4-r32cs";
 #elif defined(NM_SPX_GEN6)
         tag += "-g6ubo1-nopvt-lim1";
 #endif

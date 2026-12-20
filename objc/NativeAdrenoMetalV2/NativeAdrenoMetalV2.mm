@@ -17213,6 +17213,10 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                                                         BOOL is3D,
                                                         NSUInteger slices,
                                                         uint32_t chipId) {
+#ifdef NM_SPX_GEN6
+    // Match Gen6 non-heap placement and never attach A7xx UBWC4 metadata.
+    if (chipId==NM_AIR_CHIP_ADRENO_680_1) return NM_LAYOUT_LINEAR;
+#endif
     static const BOOL sDisableHeapTiled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
@@ -17397,6 +17401,10 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                                         BOOL is3D,
                                                         NSUInteger slices,
                                                         uint32_t chipId) {
+#ifdef NM_SPX_GEN6
+    // Match Gen6 non-heap placement and never attach A7xx UBWC4 metadata.
+    if (chipId==NM_AIR_CHIP_ADRENO_680_1) return NM_LAYOUT_TILED_6_3;
+#endif
     static const BOOL sDisableHeapDepthUbwc = []() {
         const char *e1 = getenv("NATIVE_METAL_DISABLE_HEAP_DEPTH_UBWC");
         const char *e2 = getenv("NATIVE_METAL_DISABLE_HEAP_UBWC");
@@ -17436,7 +17444,15 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
     const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    const bool spxPrivateXR =
+#ifdef NM_SPX_GEN6
+        chipId==NM_AIR_CHIP_ADRENO_680_1 && nm_v2_xr10::usesFP16(desc.pixelFormat) &&
+        nm_v2_xr10::private2D(desc.storageMode, desc.textureType);
+#else
+        false;
+#endif
+    const uint16_t fmt = spxPrivateXR ? uint16_t(NM_FMT_RGBA16_FLOAT) :
+        nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) return nil;
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const BOOL is3D = (desc.textureType == MTLTextureType3D);
@@ -17689,6 +17705,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     tex->_backendBox = _backendBox;
     tex->_res = info;
     tex->_desc = [desc copy];
+    tex->_xr10FP16 = spxPrivateXR;
     tex->_heap = self;
     tex->_heapOffset = (NSUInteger)off;
     tex->_heapAllocSize = totalBytes;
@@ -27219,6 +27236,24 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 // Promoted read-only as=1 dynamic-index Tier-2 ArgBuf storage buffer: pack as
                 // 1D FMT6_16_UINT TPL1/LSU descriptor (supporting any 2B-aligned VA via hardware
                 // STARTOFFSETTEXELS without CPU staging, bounds-clamped to live BO end).
+#ifdef NM_SPX_GEN6
+                if (nm_v2_state_chip_id(tpSt) == NM_AIR_CHIP_ADRENO_680_1) {
+                    const uint64_t capped = std::min<uint64_t>(live.remain, kMaxSsboBytes);
+                    if ((va & 3ULL) == 0ULL && capped >= 4ULL) {
+                        leaseTargetInBatch(patchBatch, live.res);
+                        if (nm_spx_gen6_buffer(va, capped & ~3ULL, dstDesc) != NM_EMIT_OK) {
+                            memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
+                        }
+                    } else {
+                        static std::atomic<uint32_t> sUnalignedGen6SsboWarns{0u};
+                        if (sUnalignedGen6SsboWarns.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                            fprintf(stderr, "[NM-V2 WARN] unaligned/short Gen6 argbuf SSBO va=0x%llx remain=%llu off=%u dyn=%u\n",
+                                    (unsigned long long)va, (unsigned long long)live.remain, p.fieldOff, (unsigned)p.hasDyn);
+                        }
+                        memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
+                    }
+                } else
+#endif
                 if ((va & 1ULL) == 0ULL) {
                     leaseTargetInBatch(patchBatch, live.res);
                     const uint64_t remain = std::min<uint64_t>(live.remain, kMaxSsboBytes);
@@ -27880,7 +27915,11 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
                 sCsConcCnt.load(std::memory_order_relaxed),
                 nm_v2_concurrent_cs_enabled() ? 1 : 0);
     }
-    if (dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _batch) {
+    if (dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _batch
+#ifdef NM_SPX_GEN6
+        && nm_v2_state_chip_id(nm_v2_cb_device_state(self)) != NM_AIR_CHIP_ADRENO_680_1
+#endif
+    ) {
         (void)nm_v2_batch_set_compute_concurrent(_batch, 1u);
     }
     return enc;
@@ -32554,7 +32593,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)insertCompressedTextureReinterpretationFlush {}
 - (void)insertUncompressedToCompressedFlush {}
 - (void)endEncoding {
-    if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch) {
+    if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch
+#ifdef NM_SPX_GEN6
+        && nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) != NM_AIR_CHIP_ADRENO_680_1
+#endif
+    ) {
         (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 0u);
     }
     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
@@ -32942,7 +32985,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _lastCsBindlessPso = nil;
     _tier2HeapsBound = NO;
     _hasLastDpWords = NO;
-    if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch) {
+    if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch
+#ifdef NM_SPX_GEN6
+        && nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) != NM_AIR_CHIP_ADRENO_680_1
+#endif
+    ) {
         (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 1u);
     }
 }
@@ -33736,7 +33783,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         ? nm_v2_pack_ubo_or_stage(_cmdBuf, b, _boundOffsets[encSlot], sz,
                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff,
                                                   NO, _pipeline->_uboSlotSizes[slot])
+#ifdef NM_SPX_GEN6
+                        : ((nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) == NM_AIR_CHIP_ADRENO_680_1)
+                            ? nm_spx_gen6_buffer(va,
+                                                 (((va & 3ULL) == 0ULL) && ((sz & 3ULL) != 0ULL) &&
+                                                  boundOff <= boundRes.size_bytes &&
+                                                  ((sz + 3ULL) & ~3ULL) <= (boundRes.size_bytes - boundOff))
+                                                     ? ((sz + 3ULL) & ~3ULL)
+                                                     : sz,
+                                                 slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+                            : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
+#else
                         : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+#endif
                     if (pst != NM_EMIT_OK) {
                         NMV2_LOCK(_cmdBuf) {
                             _cmdBuf->_error = nm_make_error(
@@ -33801,8 +33860,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     const NmEmitStatus pst = isUbo
                         ? nm_a740_pack_ubo_descriptor(tbVa, sz,
                                                       slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+#ifdef NM_SPX_GEN6
+                        : ((nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) == NM_AIR_CHIP_ADRENO_680_1)
+                            ? nm_spx_gen6_buffer(tbVa,
+                                                 (((tbVa & 3ULL) == 0ULL) && ((sz & 3ULL) != 0ULL) &&
+                                                  tbOff <= boundTbRes.size_bytes &&
+                                                  ((sz + 3ULL) & ~3ULL) <= (boundTbRes.size_bytes - tbOff))
+                                                     ? ((sz + 3ULL) & ~3ULL)
+                                                     : sz,
+                                                 slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+                            : nm_a740_pack_buffer_descriptor(tbVa, sz,
+                                                             slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
+#else
                         : nm_a740_pack_buffer_descriptor(tbVa, sz,
                                                          slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
+#endif
                     if (pst != NM_EMIT_OK) {
                         NMV2_LOCK(_cmdBuf) {
                             _cmdBuf->_error = nm_make_error(
@@ -38801,9 +38873,19 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsBGR10A2 { return YES; }
 - (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
 - (BOOL)supportsExtendedYUVFormats { return YES; }
-- (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+- (BOOL)supportsNonUniformThreadgroupSize {
+#ifdef NM_SPX_GEN6
+    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_AIR_CHIP_ADRENO_680_1) return NO;
+#endif
+    return YES;
+}
 - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
-- (BOOL)supportsIndirectDrawAndDispatch { return YES; }
+- (BOOL)supportsIndirectDrawAndDispatch {
+#ifdef NM_SPX_GEN6
+    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_AIR_CHIP_ADRENO_680_1) return NO;
+#endif
+    return YES;
+}
 - (BOOL)supportsDepthClipMode { return YES; }
 - (BOOL)supportsSamplerCompareFunction { return YES; }
 - (BOOL)supportsBlackOrWhiteSamplerBorderColors { return YES; }
@@ -38813,7 +38895,12 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsFragmentBufferWrites { return YES; }
 - (BOOL)supportsRenderMemoryBarrier { return YES; }
 - (BOOL)supportsComputeMemoryBarrier { return YES; }
-- (BOOL)supportsConcurrentComputeDispatch { return YES; }
+- (BOOL)supportsConcurrentComputeDispatch {
+#ifdef NM_SPX_GEN6
+    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_AIR_CHIP_ADRENO_680_1) return NO;
+#endif
+    return YES;
+}
 - (BOOL)supportsCombinedMSAAStoreAndResolveAction { return YES; }
 - (BOOL)supportsViewportAndScissorArray { return YES; }
 - (BOOL)supportsArrayOfTextures { return YES; }
@@ -40928,6 +41015,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
         const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
         const BOOL geomUbwcScanoutEligible =
+#ifdef NM_SPX_GEN6
+            nm_v2_state_chip_id(st)!=NM_AIR_CHIP_ADRENO_680_1 &&
+#endif
             (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
              (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
              bpr <= UINT16_MAX && !(bpr&63u) && headSlack == 0ULL && planeOffsetFromPage == 0ULL &&
@@ -41820,7 +41910,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     const uint32_t chipId = nm_v2_state_chip_id(nm_v2_state(self));
     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    const bool spxPrivateXR =
+#ifdef NM_SPX_GEN6
+        chipId==NM_AIR_CHIP_ADRENO_680_1 && nm_v2_xr10::usesFP16(desc.pixelFormat) &&
+        nm_v2_xr10::private2D(desc.storageMode, desc.textureType);
+#else
+        false;
+#endif
+    const uint16_t fmt = spxPrivateXR ? uint16_t(NM_FMT_RGBA16_FLOAT) :
+        nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const BOOL is3D = (desc.textureType == MTLTextureType3D);
@@ -45424,8 +45522,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (sampleCount!=1 || reqSampleCount!=1 || logicOpEnabled || openGLModeEnabled ||
             (descriptor.depthAttachmentPixelFormat!=MTLPixelFormatInvalid &&
              descriptor.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float) ||
-            descriptor.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid ||
-            (color.pixelFormat!=MTLPixelFormatBGRA8Unorm && color.pixelFormat!=MTLPixelFormatRGBA8Unorm &&
+            (descriptor.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid &&
+             (descriptor.stencilAttachmentPixelFormat!=MTLPixelFormatStencil8 ||
+              descriptor.depthAttachmentPixelFormat!=MTLPixelFormatInvalid ||
+              !fsFn || fsFn->_fsStencilrefRegid!=NM_AIR_INVALID_REGID)) ||
+            (color.pixelFormat!=MTLPixelFormatR8Unorm && color.pixelFormat!=MTLPixelFormatR16Float &&
+             color.pixelFormat!=MTLPixelFormatRG16Float &&
+             color.pixelFormat!=MTLPixelFormatBGRA8Unorm && color.pixelFormat!=MTLPixelFormatRGBA8Unorm &&
              color.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB && color.pixelFormat!=MTLPixelFormatRGBA8Unorm_sRGB &&
              color.pixelFormat!=MTLPixelFormatRGBA16Float && color.pixelFormat!=MTLPixelFormatRGB10A2Unorm &&
              color.pixelFormat!=MTLPixelFormatBGR10A2Unorm && !nm_v2_xr10::usesFP16(color.pixelFormat)) ||
@@ -45439,7 +45542,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 unsigned(color.pixelFormat),unsigned(reqSampleCount),unsigned(descriptor.depthAttachmentPixelFormat),
                 unsigned(descriptor.stencilAttachmentPixelFormat),int(color.blendingEnabled),unsigned(attrCount),
                 unsigned(fsFn->_fsPrefetch.count));
-            if(error)*error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported A680 SYSMEM pipeline");
+            if(error)*error=nm_make_error(NM_V2_ERR_UNSUPPORTED,[NSString stringWithFormat:
+                @"Unsupported A680 SYSMEM pipeline fmt=%u samples=%u depth=%u stencil=%u blend=%d attrs=%u prefetch=%u vs=%d fs=%d",
+                unsigned(color.pixelFormat),unsigned(reqSampleCount),unsigned(descriptor.depthAttachmentPixelFormat),
+                unsigned(descriptor.stencilAttachmentPixelFormat),int(color.blendingEnabled),unsigned(attrCount),
+                unsigned(fsFn->_fsPrefetch.count),int(vsFn->_hasAirCompiled),int(fsFn->_hasAirCompiled)]);
             return nil;
         }
         for(NSUInteger idx=1;idx<8;++idx) {
