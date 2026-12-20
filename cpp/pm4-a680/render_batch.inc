@@ -8,42 +8,52 @@ namespace {
 // VFD fetch limits come from live registry leases, not the API object's
 // reported length alone. Program every active binding again after restore.
 template<typename Check>
-bool vertex_input(Stream &s,const NmVertexInputPayload &v,const Check &resource) {
-    if(v.binding_count>16||v.attr_count>16)return false;
-    s.reg(A6XX_VFD_CNTL_0(.fetch_cnt=v.attr_count,.decode_cnt=v.attr_count));
+const char *vertex_input(Stream &s,const NmVertexInputPayload &v,const Check &resource) {
+    if(v.binding_count>16||v.attr_count>16)return "VFD count";
     for(unsigned i=0;i<v.binding_count;++i){
         auto &b=v.bindings[i];
         if(!b.size_bytes||b.size_bytes>UINT32_MAX||b.stride>65535||b.step_function>1||
-           !resource(b.va,b.size_bytes,1))return false;
+           !resource(b.va,b.size_bytes,1))return "VFD buf";
+    }
+    struct ResolvedAttr { uint32_t buffer_index,offset,mask,reg; a6xx_format fmt; bool fp,instanced; a3xx_color_swap swap; };
+    ResolvedAttr resolved[16]{};
+    for(unsigned i=0;i<v.attr_count;++i){
+        auto &a=v.attrs[i];
+        if(a.buffer_index>=v.binding_count||a.offset>4095||(a.dst_regid&~0xfffu))return "VFD attr";
+        auto &b=v.bindings[a.buffer_index];
+        if(a.offset>=b.size_bytes)return "VFD attr";
+        bool fp=true;uint32_t mask=0;
+        a3xx_color_swap swap=WZYX;
+        auto fmt=map_vertex_format(a.vertex_format,fp,mask,swap);
+        if(fmt==FMT6_NONE)return "VFD fmt";
+        unsigned reg=a.dst_regid&255u;
+        if(reg>Invalid)return "VFD reg";
+        if(a.dst_regid>>8)mask=a.dst_regid>>8;
+        if(reg==Invalid)mask=0;
+        resolved[i]={a.buffer_index,a.offset,mask,reg,fmt,fp,bool(b.step_function),swap};
+    }
+    s.reg(A6XX_VFD_CNTL_0(.fetch_cnt=v.attr_count,.decode_cnt=v.attr_count));
+    for(unsigned i=0;i<v.binding_count;++i){
+        auto &b=v.bindings[i];
         s.address(REG_A6XX_VFD_VERTEX_BUFFER_BASE(i),b.va);
         s.reg(A6XX_VFD_VERTEX_BUFFER_SIZE(i,.dword=uint32_t(b.size_bytes)));
         s.reg(A6XX_VFD_VERTEX_BUFFER_STRIDE(i,.dword=b.stride));
     }
     for(unsigned i=0;i<v.attr_count;++i){
-        auto &a=v.attrs[i];
-        if(a.buffer_index>=v.binding_count||a.offset>4095||(a.dst_regid&~0xfffu))return false;
-        auto &b=v.bindings[a.buffer_index];
-        if(a.offset>=b.size_bytes)return false;
-        bool fp=true;uint32_t mask=0;
-        a3xx_color_swap swap=WZYX;
-        auto fmt=map_vertex_format(a.vertex_format,fp,mask,swap);
-        if(fmt==FMT6_NONE)return false;
-        unsigned reg=a.dst_regid&255u;
-        if(reg>Invalid)return false;
-        if(a.dst_regid>>8)mask=a.dst_regid>>8;
-        if(reg==Invalid)mask=0;
+        const auto &a=resolved[i];
         s.reg(A6XX_VFD_FETCH_INSTR_INSTR(i,.idx=a.buffer_index,.offset=a.offset,
-              .instanced=bool(b.step_function),.format=fmt,.swap=swap,.unk30=true,._float=fp));
+              .instanced=a.instanced,.format=a.fmt,.swap=a.swap,.unk30=true,._float=a.fp));
         s.reg(A6XX_VFD_FETCH_INSTR_STEP_RATE(i,.dword=1));
-        s.reg(A6XX_VFD_DEST_CNTL_INSTR(i,.writemask=mask,.regid=reg));
+        s.reg(A6XX_VFD_DEST_CNTL_INSTR(i,.writemask=a.mask,.regid=a.reg));
     }
-    return s.good;
+    return nullptr;
 }
 
 // Passes and draws are records in the same bounded command table. A
 // desktop transaction can exceed 32 passes and 256 draws without filling
 // the IB. Keep the command/resource limits and check every emitted word.
-constexpr uint32_t MaxCommands=4096;
+constexpr uint32_t MaxCommands=16384;
+constexpr uint32_t MaxIbWords=1000000u;
 constexpr uint32_t MaxPixels=4096;
 constexpr uint32_t copy_bytes_per_texel(uint32_t f){
     switch(f){
@@ -712,7 +722,9 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                        const IbLimits &limits,SegmentedBatch &out) {
     out={};
     uint32_t ci=0,op=0,format=0,mode=0,layout=0,cc=0,sc=0,cw=0,ch=0,st=0;
+    const Stream *stream_ptr=nullptr;
     auto deny=[&](const char *reason){
+        if(stream_ptr && !stream_ptr->good)return NM_EMIT_ERR_OUT_OF_CAPACITY;
         std::fprintf(stderr,"SPX Gen6 unsupported: %s\n",reason);
 #if defined(__APPLE__) && defined(NM_SPX_GEN6)
         // WindowServer has no terminal. Keep the first errors queryable
@@ -731,7 +743,7 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
        !limits.max_segments || limits.max_dwords_per_ib<512 ||
        limits.lrz_scratch_bytes!=Page || (done&4095) || done<0x100000000ull ||
        done>0x200000000ull-Page || limits.oq_scratch_va || h.fence_count ||
-       h.command_count>MaxCommands || h.resource_count>4096)
+       h.command_count>MaxCommands || h.resource_count>8192)
         return deny("batch contract");
     auto resource=[&](uint64_t va,uint64_t length,uint32_t align,bool write=false,uint32_t layout=NM_LAYOUT_LINEAR) {
         if(!length || va<0x100000000ull || va>=0x200000000ull ||
@@ -747,9 +759,11 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
     };
     const bool log=std::getenv("NM_SPX_TRACE_BATCH")!=nullptr;
     // Produce a single ordered IB and publish only on success. No hidden splits.
-    const size_t cap=std::min({limits.max_dwords_per_ib,262144u,32768u+h.command_count*544u});
+    const size_t cap=std::min<size_t>({limits.max_dwords_per_ib,MaxIbWords,
+                                         size_t(32768u)+size_t(h.command_count)*640u});
     std::vector<uint32_t> storage(cap);
     Stream s{storage.data(),cap};
+    stream_ptr=&s;
     Frame fb{};Depth depth{};NmVertexInputPayload vertex{};
     Pipeline p{};
     uint64_t rt=0,vs=0,fs=0,table[4]={},tableBytes[4]={};
@@ -1379,12 +1393,17 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                    !resource(table[1],need,64))return deny("prefetch table");
             }
             program(s,p,vs,fs,table[0]);
+            if(!s.good)return NM_EMIT_ERR_OUT_OF_CAPACITY;
             if(log)std::fprintf(stderr,"Gen6 draw=%u vfd=%u psize=%u stride=%u indexed=%d\n",
                          draws,vertex.attr_count,p.link.psize_loc,p.link.stride_in_vpc,int(indexed));
-            if((vertex.attr_count||vertex.binding_count)&&!vertex_input(s,vertex,resource))return deny("VFD binding");
+            if(vertex.attr_count||vertex.binding_count){
+                if(const char *vfdErr=vertex_input(s,vertex,resource))return deny(vfdErr);
+                if(!s.good)return NM_EMIT_ERR_OUT_OF_CAPACITY;
+            }
             if(haveViewport&&!viewport(s,fb,view))return deny("viewport");
             if(p.fetch_mask && !feedback(s,fb,p.fetch_mask,done))return deny("feedback descriptor");
             emit_ubos();
+            if(!s.good)return NM_EMIT_ERR_OUT_OF_CAPACITY;
             if(!emit_constants())return deny("constant upload");
             if(p.dpWords){
                 // IR3_DP_VS is shader-visible, separate from the VFD offsets.

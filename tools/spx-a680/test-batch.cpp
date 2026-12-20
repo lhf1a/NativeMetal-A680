@@ -231,7 +231,7 @@ int main(){
         struct LargeWire {
             NmCommandBatchHeader header;
             NmResourceDescriptor resources[5];
-            NmCommandRecord cmds[4097];
+            NmCommandRecord cmds[16385];
             decltype(w.pd) data;
         };
         auto large=[&](unsigned np,unsigned nd,unsigned nc,unsigned budget,unsigned fault){
@@ -246,7 +246,7 @@ int main(){
             lh.relocs_offset=lh.fences_offset=lh.total_bytes;
             lh.command_count=nc;lh.commands_bytes=nc*sizeof(w.c[0]);
             unsigned pos=0;
-            assert(np && nd>=np && nc>=2*np+3*nd && nc<=4097);
+            assert(np && nd>=np && nc>=2*np+3*nd && nc<=16385);
             for(unsigned pass=0;pass<np;++pass){
                 z->cmds[pos++]=w.c[0];
                 const unsigned end=(pass+1)*nd/np;
@@ -274,7 +274,7 @@ int main(){
                 assert(out.words.empty()&&out.segments.empty());
                 return int(status);
             }
-            assert(out.words.size()<=budget&&out.words.size()<=262144&&out.segments.size()==1);
+            assert(out.words.size()<=budget&&out.words.size()<=1000000&&out.segments.size()==1);
             assert(out.segments[0].word_count==out.words.size());
             unsigned drawPackets=0;
             for(size_t j=0;j<out.words.size();){
@@ -292,14 +292,15 @@ int main(){
         int failed=0;
         for(const auto &v : std::vector<std::array<unsigned,3>>{
              {32,32,160},{33,33,165},{1,256,770},{1,257,773},
-             {43,214,1532},{56,283,1926},{86,322,2320},{42,208,1391}}){
+             {43,214,1532},{56,283,1926},{86,322,2320},{42,208,1391},
+             {131,452,3060}}){
             failed+=large(v[0],v[1],v[2],desktop,0)!=NM_EMIT_OK;
         }
-        assert(large(32,32,160,1024,0)!=NM_EMIT_OK);
+        assert(large(32,32,160,1024,0)==NM_EMIT_ERR_OUT_OF_CAPACITY);
         assert(large(1,500,1502,desktop,0)==NM_EMIT_OK);
-        assert(large(1,600,1802,desktop,0)!=NM_EMIT_OK);
-        assert(large(1,1,4096,desktop,0)==NM_EMIT_OK);
-        assert(large(1,1,4097,desktop,0)==NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        assert(large(1,600,1802,desktop,0)==NM_EMIT_OK);
+        assert(large(1,1,16384,desktop,0)==NM_EMIT_OK);
+        assert(large(1,1,16385,desktop,0)==NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         for(unsigned f=1;f<=5;++f)assert(large(2,2,10,desktop,f)==NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         if(failed)return 79;
         puts("Gen6 pass and draw budgets; late failure atomicity PASS");
@@ -661,8 +662,8 @@ int main(){
     auto draws=[&](){return std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3));};
     assert(draws()==2);
     l.max_dwords_per_ib=512;
-    // Keep this existing failure observable to clients, including its code.
-    assert(run()==NM_EMIT_ERR_UNSUPPORTED_FEATURE&&out.words.empty()&&out.segments.empty());
+    // Overflowing the IB budget must report OUT_OF_CAPACITY, never UNSUPPORTED_FEATURE.
+    assert(run()==NM_EMIT_ERR_OUT_OF_CAPACITY&&out.words.empty()&&out.segments.empty());
     l.max_dwords_per_ib=16384;
     for(int i=0;i<6;++i)w.c[6+i]=w.c[i];
     resize(12);assert(run()==NM_EMIT_OK && draws()==4);
@@ -732,11 +733,11 @@ int main(){
     vi.attrs[0]={0,4,NM_VTX_FMT_FLOAT2,0x304};
     uint32_t scratch[128]{};Stream stream{scratch,128};
     auto valid=[&](uint64_t va,uint64_t len,uint32_t){return va==desc && len<=128;};
-    assert(vertex_input(stream,vi,valid));
+    assert(vertex_input(stream,vi,valid)==nullptr);
     vi.attrs[0].buffer_index=1;
-    assert(!vertex_input(stream,vi,valid));
+    assert(vertex_input(stream,vi,valid)!=nullptr);
     vi.attrs[0].buffer_index=0;vi.bindings[0].size_bytes=256;
-    assert(!vertex_input(stream,vi,valid));
+    assert(vertex_input(stream,vi,valid)!=nullptr);
     // Gen6 2-MRT + S8 + 0-MRT stencil-only + multi-MRT fb_fetch + FRAG_FACE.
     {
         const auto saved=w;
@@ -1159,6 +1160,37 @@ int main(){
         bw.c[0]=bw.c[2];bw.h.command_count=1;bw.h.commands_bytes=sizeof(bw.c[0]);
         assert(brun()==NM_EMIT_OK&&(out.segments[0].flags&NM_IB_SEG_HAS_POST_BARRIER));
         puts("Gen6 blits+sync: FILL_BUFFER(aligned+unaligned), CLEAR_TEXTURE, SIGNAL/WAIT_FENCE, 2 rejects PASS");
+    }
+    {
+        // 4. Active VFD binding + tight IB budget must return OUT_OF_CAPACITY, never UNSUPPORTED_FEATURE.
+        struct VfdCapWire {
+            NmCommandBatchHeader h{};
+            NmResourceDescriptor rs[5]{};
+            NmCommandRecord c[8]{};
+            decltype(w.pd) data{};
+        } vw{};
+        vw.h=w.h;vw.data=w.pd;std::copy_n(w.rs,5,vw.rs);
+        vw.h.total_bytes=sizeof(vw);
+        vw.h.resources_offset=offsetof(VfdCapWire,rs);
+        vw.h.commands_offset=offsetof(VfdCapWire,c);
+        vw.h.payload_offset=offsetof(VfdCapWire,data);
+        vw.h.payload_bytes=sizeof(vw.data);
+        vw.h.relocs_offset=vw.h.fences_offset=vw.h.total_bytes;
+        vw.h.command_count=8;vw.h.commands_bytes=sizeof(vw.c);
+        vw.c[0]=w.c[0]; // BEGIN_PASS
+        vw.c[1]=w.c[1]; // SET_PIPELINE
+        vw.c[2]=w.c[11]; // SET_VERTEX_INPUT (valid VFD binding)
+        vw.c[3]=w.c[2]; // SET_VIEWPORT
+        vw.c[4]=w.c[3]; // DRAW #1
+        vw.c[5]=w.c[1]; // SET_PIPELINE
+        vw.c[6]=w.c[3]; // DRAW #2 (overflows 512-dword IB inside program/vertex_input)
+        vw.c[7]=w.c[4]; // END_PASS
+        auto vlim=l;vlim.max_dwords_per_ib=512;
+        const auto *ptr=reinterpret_cast<const uint8_t*>(&vw);
+        assert(nm_command_batch_validate_opts(ptr,sizeof(vw),1,0)==NM_EMIT_OK);
+        assert(nm::pm4::emit_gen6(ptr,vw.h,vlim,out)==NM_EMIT_ERR_OUT_OF_CAPACITY);
+        assert(out.words.empty()&&out.segments.empty());
+        puts("Gen6 VFD capacity overflow returns NM_EMIT_ERR_OUT_OF_CAPACITY PASS");
     }
     puts("Gen6: two passes, 4 draws, 5 blend operations, clear, texture tables, feedback, partial D32, indexed, VFD, 24 rejection cases PASS");
 }

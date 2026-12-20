@@ -160,7 +160,8 @@ def main():
             if symbol not in symbols.split():
                 raise RuntimeError('missing: '+symbol)
         (c/'Resources/gpu-build.json').write_text(json.dumps(dict(driver='NativeAdrenoMetalV2',
-            arch='arm64',spx_baseline='0x17b',desktop_qualified=False),indent=2)+'\n')
+            arch='arm64',spx_baseline='0x17b',
+            desktop_qualified=(os.environ.get('SPX_DESKTOP_QUALIFIED')=='1')),indent=2)+'\n')
         # NFS AppleDouble metadata below Contents/MacOS is otherwise
         # mistaken for unsigned nested executable code by codesign.
         for junk in bundle.rglob('._*'):

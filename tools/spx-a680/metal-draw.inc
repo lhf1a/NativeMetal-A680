@@ -38,10 +38,9 @@ static int metalDraw(io_service_t svc, const char *image, bool alternate) {
     printf("MTLRenderPipelineState=%s vs=%s fs=%s\n",object_getClassName(pipeline),
            desc.vertexFunction.name.UTF8String,desc.fragmentFunction.name.UTF8String);
     MTLRenderPipelineDescriptor *invalid=[desc copy];
-    invalid.colorAttachments[0].blendingEnabled=YES;
-    invalid.colorAttachments[0].sourceRGBBlendFactor=MTLBlendFactorBlendColor;
+    invalid.rasterSampleCount=4;
     if([device newRenderPipelineStateWithDescriptor:invalid error:&error])return 38;
-    printf("unsupported constant blend rejected\n");
+    printf("unsupported MSAA pipeline rejected\n");
     NSDictionary *cfg=@{(id)kIOSurfaceWidth:@(W),(id)kIOSurfaceHeight:@(H),
         (id)kIOSurfaceBytesPerRow:@(Stride),(id)kIOSurfaceBytesPerElement:@4,
         (id)kIOSurfaceAllocSize:@(Bytes),(id)kIOSurfacePixelFormat:@(0x42475241)};
