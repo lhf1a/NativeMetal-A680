@@ -11,3 +11,11 @@ metal-plan = { path = "../metal-plan" }
 
 [features]
 spx-a680 = []
+
+[[example]]
+name = "spx-a680"
+path = "../../tools/spx-a680/live.rs"
+required-features = ["spx-a680"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nm_spx_fixture)'] }

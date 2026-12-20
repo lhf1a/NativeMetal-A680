@@ -56,15 +56,58 @@ impl Peer {
             .chunks_exact(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
             .collect();
-        assert_eq!(w.len(), 76);
+        if w[0] == 0x70758005 {
+            // Independent row decoder. Check pitch, low/high order and padding;
+            // never build the expected result by calling the emitter.
+            assert_eq!(&w[w.len() - 2..], &[0x70928000, 0x70268000]);
+            let packets = &w[..w.len() - 2];
+            assert_eq!(packets.len() % 6, 0);
+            assert!((1..=24).contains(&(packets.len() / 6)));
+            let page = |a: u64| {
+                self.k
+                    .bos
+                    .iter()
+                    .find_map(|(id, b)| (b.iova == Some(a & !4095)).then_some(*id))
+                    .unwrap()
+            };
+            let addr = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+            let src = page(addr(w[2], w[3]));
+            let dst = page(addr(w[4], w[5]));
+            assert_ne!(src, dst);
+            assert_ne!(src, ib.handle);
+            assert_ne!(dst, ib.handle);
+            let a = self.k.bos[&src].iova.unwrap();
+            let b = self.k.bos[&dst].iova.unwrap();
+            for (y, row) in packets.chunks_exact(6).enumerate() {
+                assert_eq!(row[0], 0x70758005);
+                assert_eq!(row[1], w[1]);
+                assert!((1..=31).contains(&row[1]));
+                let n = 4 * row[1] as usize;
+                let s = 64 + 128 * y;
+                let d = 64 + 160 * y;
+                assert_eq!(addr(row[2], row[3]), a + s as u64);
+                assert_eq!(addr(row[4], row[5]), b + d as u64);
+                if !matches!(self.outcome, Outcome::SkipCopy) {
+                    let data = self.k.bos[&src].backing[s..s + n].to_vec();
+                    self.k.bos.get_mut(&dst).unwrap().backing[d..d + n].copy_from_slice(&data);
+                }
+            }
+            match self.outcome {
+                Outcome::Clobber => self.k.bos.get_mut(&dst).unwrap().backing[64 + 124] ^= 1,
+                Outcome::Suspend => self.k.suspends += 1,
+                _ => {}
+            }
+            return;
+        }
+        assert_eq!(w.len(), 77);
         // Independent constants from the A6xx Type-7 layout. Count is in DWORDs.
         assert_eq!(w[0], 0x703d8042);
-        assert_eq!(w[67], 0x70928000);
-        assert_eq!(&w[68..70], &[0x70758005, 64][..]);
-        assert_eq!(&w[74..], &[0x70928000, 0x70268000][..]);
+        assert_eq!(&w[67..69], &[0x70928000, 0x70138000]);
+        assert_eq!(&w[69..71], &[0x70758005, 64][..]);
+        assert_eq!(&w[75..], &[0x70928000, 0x70268000][..]);
         let addr = |i: usize| u64::from(w[i]) | (u64::from(w[i + 1]) << 32);
-        assert_eq!(addr(1), addr(70));
-        assert_ne!(addr(1), addr(72));
+        assert_eq!(addr(1), addr(71));
+        assert_ne!(addr(1), addr(73));
         let find = |a: u64| {
             self.k
                 .bos
@@ -73,7 +116,7 @@ impl Peer {
                 .unwrap()
         };
         let src = find(addr(1));
-        let dst = find(addr(72));
+        let dst = find(addr(73));
         assert_ne!(ib.handle, src);
         assert_ne!(ib.handle, dst);
         let from_ib = raw[12..268].to_vec();
@@ -133,7 +176,7 @@ fn spx_a680_is_not_an_a7xx_device() {
 }
 #[test]
 fn spx_rejects_mismatched_board_or_coherency() {
-    for i in 0..7 {
+    for i in 0..10 {
         let mut p = Peer::default();
         match i {
             0 => p.info.gmem_bytes += 1,
@@ -142,6 +185,9 @@ fn spx_rejects_mismatched_board_or_coherency() {
             3 => p.info.ubwc_version = 4,
             4 => p.info.highest_bank_bit = 15,
             5 => p.info.flags = 1,
+            6 => p.info.uche_trap_base ^= 4096,
+            7 => p.info.ubwc_swizzle = 0,
+            8 => p.info.macrotile_mode = 0,
             _ => p.k.params_flags = 0,
         }
         assert!(matches!(Sq2Blit::open(p, 1), Err(Error::AbiMismatch(_))));
@@ -154,7 +200,7 @@ fn spx_private_blit() {
         .blit_readback()
         .unwrap();
     assert!(result.fence > 0);
-    assert_eq!((result.verified_bytes, result.command_dwords), (8192, 76));
+    assert_eq!((result.verified_bytes, result.command_dwords), (8192, 77));
     println!("SQ2 simulated CP: {result:?}");
 }
 #[test]
@@ -184,6 +230,64 @@ fn spx_fence_is_not_a_pixel_or_data_proof() {
                 })
             )),
             _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn spx_bgra8_pitched_rows() {
+    for (width, height) in [(1, 1), (31, 23), (17, 5), (31, 24)] {
+        let pixels: Vec<u8> = (0..width * height * 4)
+            .map(|i| (i ^ (i >> 5)) as u8)
+            .collect();
+        let device = Sq2Blit::open(Peer::default(), 1).unwrap();
+        assert_eq!(device.profile().1.chip_id, SQ2_CHIP);
+        let (r, got) = device.copy_bgra8(&pixels, width, height).unwrap();
+        assert_eq!(got, pixels);
+        assert!(r.fence > 0);
+        assert_eq!((r.verified_bytes, r.command_dwords), (8192, height * 6 + 2));
+        println!("SQ2 simulated {width}x{height} BGRA8: {r:?}");
+    }
+}
+
+#[test]
+fn spx_bgra8_rejects_bad_extents_before_submission() {
+    for (w, h, len) in [
+        (0, 1, 0),
+        (1, 0, 0),
+        (32, 1, 128),
+        (1, 25, 100),
+        (usize::MAX, 2, 1),
+        (1, 1, 3),
+        (1, 1, 5),
+    ] {
+        let peer = Peer {
+            outcome: Outcome::FailSubmit,
+            ..Default::default()
+        };
+        let result = Sq2Blit::open(peer, 1)
+            .unwrap()
+            .copy_bgra8(&vec![0; len], w, h);
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    }
+}
+
+#[test]
+fn spx_bgra8_rejects_skips_padding_corruption_and_reset() {
+    for outcome in [Outcome::SkipCopy, Outcome::Clobber, Outcome::Suspend] {
+        let peer = Peer {
+            outcome,
+            ..Default::default()
+        };
+        let result = Sq2Blit::open(peer, 1)
+            .unwrap()
+            .copy_bgra8(&[0xa9; 31 * 23 * 4], 31, 23);
+        match outcome {
+            Outcome::Suspend => assert!(matches!(result, Err(Error::GpuSuspended { .. }))),
+            _ => assert!(matches!(
+                result,
+                Err(Error::InvalidArgument("SQ2 blit readback mismatch"))
+            )),
         }
     }
 }

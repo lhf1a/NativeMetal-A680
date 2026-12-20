@@ -6,9 +6,12 @@ use crate::abi::{NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, device_flags,
 use crate::transport::XnuAdrenoTransport;
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
-    CoherencyMode, ImageLayout, NmResourceDescriptor, NmVisibilityContract, PixelFormat,
-    ResourceKind,
+    CoherencyMode, ImageLayout, NmVisibilityContract, PixelFormat, ResourceKind,
 };
+
+#[cfg(any(test, nm_spx_fixture))]
+#[path = "spx_scale.rs"]
+mod scale;
 
 pub const SQ2_CHIP: u32 = 0x0608_0001;
 const VA_BASE: u64 = 1 << 32;
@@ -22,7 +25,8 @@ fn check_profile(p: &NativeAdrenoAbiParams, d: &NativeAdrenoAbiDeviceInfo) -> Re
         return Err(Error::UnsupportedChip(d.chip_id));
     }
     // Kernel-published values, not a generic Snapdragon assumption.
-    if d.gmem_base != 0
+    if d.uche_trap_base != 0x0001_ffff_ffff_f000
+        || d.gmem_base != 0
         || d.gmem_bytes != 0x20_0000
         || d.ubwc_version != 3
         || d.highest_bank_bit != 16
@@ -51,18 +55,24 @@ fn pkt(op: u32, n: u32) -> u32 {
     0x7000_0000 | (op << 16) | (parity(op) << 23) | n | (parity(n) << 15)
 }
 
-fn emit(src: u64, dst: u64, data: &[u32; COUNT]) -> Result<Vec<u32>, Error> {
-    // No caller-provided VA: these are the bases of two dedicated 4K pages.
+fn validate_pages(src: u64, dst: u64) -> Result<(), Error> {
     let page = |a: u64| (VA_BASE..VA_END).contains(&a) && a.is_multiple_of(PAGE as u64);
     if !page(src) || !page(dst) || src == dst {
         return Err(Error::InvalidArgument("invalid SQ2 blit pages"));
     }
+    Ok(())
+}
+
+fn emit(src: u64, dst: u64, data: &[u32; COUNT]) -> Result<Vec<u32>, Error> {
+    validate_pages(src, dst)?;
     let s = src + OFFSET as u64;
     let d = dst + OFFSET as u64;
-    let mut ib = Vec::with_capacity(COUNT + 12);
+    let mut ib = Vec::with_capacity(COUNT + 13);
     ib.extend([pkt(0x3d, COUNT as u32 + 2), s as u32, (s >> 32) as u32]); // CP_MEM_WRITE
     ib.extend(data);
-    ib.push(pkt(0x12, 0)); // CP_WAIT_MEM_WRITES
+    // SQ2: order CP writes before the dependent CP read. WAIT_MEM_WRITES
+    // alone can retire the fence with old data in the destination.
+    ib.extend([pkt(0x12, 0), pkt(0x13, 0)]); // WAIT_MEM_WRITES, WAIT_FOR_ME
     ib.extend([
         pkt(0x75, 5),
         COUNT as u32,
@@ -73,6 +83,59 @@ fn emit(src: u64, dst: u64, data: &[u32; COUNT]) -> Result<Vec<u32>, Error> {
     ]);
     ib.extend([pkt(0x12, 0), pkt(0x26, 0)]); // wait writes, idle; kernel owns the fence
     Ok(ib)
+}
+
+// A single bounded tile. Different pitches expose mistaken row addressing.
+// The source and destination have an untouched guard on every side.
+#[derive(Clone, Copy)]
+struct Tile {
+    row: usize,
+    rows: usize,
+}
+
+impl Tile {
+    const SRC_PITCH: usize = 128;
+    const DST_PITCH: usize = 160;
+    fn new(width: usize, height: usize, len: usize) -> Result<Self, Error> {
+        if !(1..=31).contains(&width) || !(1..=24).contains(&height) || len != width * height * 4 {
+            return Err(Error::InvalidArgument(
+                "expected a packed 1..31 by 1..24 BGRA8 tile",
+            ));
+        }
+        Ok(Self {
+            row: width * 4,
+            rows: height,
+        })
+    }
+
+    fn rows_at(self, pitch: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (0..self.rows).map(move |y| {
+            let start = OFFSET + y * pitch;
+            start..start + self.row
+        })
+    }
+
+    fn emit(self, src: u64, dst: u64) -> Result<Vec<u32>, Error> {
+        validate_pages(src, dst)?;
+        let mut ib = Vec::with_capacity(self.rows * 6 + 2);
+        for (s, d) in self
+            .rows_at(Self::SRC_PITCH)
+            .zip(self.rows_at(Self::DST_PITCH))
+        {
+            let a = src + s.start as u64;
+            let b = dst + d.start as u64;
+            ib.extend([
+                pkt(0x75, 5),
+                (self.row / 4) as u32,
+                a as u32,
+                (a >> 32) as u32,
+                b as u32,
+                (b >> 32) as u32,
+            ]);
+        }
+        ib.extend([pkt(0x12, 0), pkt(0x26, 0)]);
+        Ok(ib)
+    }
 }
 
 fn request() -> ResourceAllocRequest {
@@ -93,6 +156,14 @@ fn request() -> ResourceAllocRequest {
         },
         external_handle: None,
     }
+}
+
+struct Transfer {
+    src: [u8; PAGE],
+    dst: [u8; PAGE],
+    expected_src: [u8; PAGE],
+    expected_dst: [u8; PAGE],
+    ib: Vec<u32>,
 }
 
 /// Intentionally does not expose the generic A740 command path or raw address submission.
@@ -117,9 +188,78 @@ impl<T: XnuAdrenoTransport> Sq2Blit<T> {
         Ok(Self { inner })
     }
 
+    pub fn profile(&self) -> (NativeAdrenoAbiParams, NativeAdrenoAbiDeviceInfo) {
+        (self.inner.params(), self.inner.device_info())
+    }
+
+    /// Exercise both CP_MEM_WRITE and CP_MEMCPY before trying pitched copies.
+    pub fn blit_readback(self) -> Result<Readback, Error> {
+        let pattern: [u32; COUNT] =
+            core::array::from_fn(|i| 0x68a0_0000 ^ (i as u32 * 0x0101_0101));
+        let src = [0x53; PAGE];
+        let mut expected_src = src;
+        let mut expected_dst = [0xa9; PAGE];
+        for (i, word) in pattern.iter().enumerate() {
+            let start = OFFSET + i * 4;
+            expected_src[start..start + 4].copy_from_slice(&word.to_le_bytes());
+            expected_dst[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        self.execute(|a, b| {
+            Ok(Transfer {
+                src,
+                dst: [0xa9; PAGE],
+                expected_src,
+                expected_dst,
+                ib: emit(a, b, &pattern)?,
+            })
+        })
+        .map(|(stats, _)| stats)
+    }
+
+    /// Input and result are packed BGRA8. Only the two private, padded pages
+    /// ever reach the device. No IOSurface, external addresses or raw IBs.
+    pub fn copy_bgra8(
+        self,
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+    ) -> Result<(Readback, Vec<u8>), Error> {
+        let tile = Tile::new(width, height, pixels.len())?;
+        let mut src = [0x53; PAGE];
+        let mut expected = [0xa9; PAGE];
+        let mut initial_dst = expected;
+        for (row, (s, d)) in pixels.chunks_exact(tile.row).zip(
+            tile.rows_at(Tile::SRC_PITCH)
+                .zip(tile.rows_at(Tile::DST_PITCH)),
+        ) {
+            src[s].copy_from_slice(row);
+            // Poison each payload byte, even when pixels equal guard bytes.
+            for (byte, value) in initial_dst[d.clone()].iter_mut().zip(row) {
+                *byte = !*value;
+            }
+            expected[d].copy_from_slice(row);
+        }
+        let (stats, page) = self.execute(|a, b| {
+            Ok(Transfer {
+                src,
+                dst: initial_dst,
+                expected_src: src,
+                expected_dst: expected,
+                ib: tile.emit(a, b)?,
+            })
+        })?;
+        let mut output = Vec::with_capacity(pixels.len());
+        for row in tile.rows_at(Tile::DST_PITCH) {
+            output.extend_from_slice(&page[row]);
+        }
+        Ok((stats, output))
+    }
+
     /// One shot by design: failed submits/waits cannot leave a reusable queue.
-    /// A retired fence alone is not a pass. Check both full pages including guards.
-    pub fn blit_readback(mut self) -> Result<Readback, Error> {
+    fn execute(
+        mut self,
+        prepare: impl FnOnce(u64, u64) -> Result<Transfer, Error>,
+    ) -> Result<(Readback, Vec<u8>), Error> {
         let b = &mut self.inner;
         let before = b.poll_status()?;
         let check_restart = |b: &mut XnuAdrenoBackend<T>| {
@@ -136,44 +276,58 @@ impl<T: XnuAdrenoTransport> Sq2Blit<T> {
         };
         let src = b.allocate_or_import(&request())?;
         let dst = b.allocate_or_import(&request())?;
-        let pages: [(&NmResourceDescriptor, u8); 2] = [(&src, 0x53), (&dst, 0xa9)];
-        for (r, guard) in pages {
+        let batch = prepare(src.gpu_addr.va, dst.gpu_addr.va)?;
+        let (expected_src, expected_dst) = (&batch.expected_src, &batch.expected_dst);
+        let ib = &batch.ib;
+        for (r, data) in [(&src, &batch.src), (&dst, &batch.dst)] {
             if r.gpu_addr.size_bytes < PAGE as u64
                 || r.visibility.coherency_mode != CoherencyMode::OwnedCoherent as u32
             {
                 return Err(Error::AbiMismatch("SQ2 page allocation"));
             }
-            b.write_bo(r.token, 0, &[guard; PAGE])?;
+            b.write_bo(r.token, 0, data)?;
             b.make_gpu_visible(r.token)?;
         }
-        let pattern: [u32; COUNT] =
-            core::array::from_fn(|i| 0x68a0_0000 ^ (i as u32 * 0x0101_0101));
-        let ib = emit(src.gpu_addr.va, dst.gpu_addr.va, &pattern)?;
-        let fence = b.submit_ibs(&[&ib], None, 0)?;
+        let fence = b.submit_ibs(&[ib], None, 0)?;
         if !b.wait(fence, 1_000_000_000)? {
             return Err(Error::InvalidArgument("SQ2 command did not retire"));
         }
         check_restart(b)?;
-        for (r, guard) in pages {
-            b.make_cpu_visible(r.token)?;
-            let got = b.read_bo(r.token, 0, PAGE)?;
-            let mut expected = [guard; PAGE];
-            for (i, x) in pattern.iter().enumerate() {
-                expected[OFFSET + 4 * i..OFFSET + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        b.make_cpu_visible(src.token)?;
+        b.make_cpu_visible(dst.token)?;
+        let from = b.read_bo(src.token, 0, PAGE)?;
+        let to = b.read_bo(dst.token, 0, PAGE)?;
+        if from.as_slice() != expected_src || to.as_slice() != expected_dst {
+            for (page, got, expected) in [("src", &from, expected_src), ("dst", &to, expected_dst)]
+            {
+                let mut bad = got
+                    .iter()
+                    .zip(expected)
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b);
+                if let Some((first, _)) = bad.next() {
+                    eprintln!(
+                        "A680 fence={} page={page} mismatch_bytes={} first_offset={first} ib_dwords={}",
+                        fence.value,
+                        1 + bad.count(),
+                        ib.len()
+                    );
+                }
             }
-            if got != expected {
-                return Err(Error::InvalidArgument("SQ2 blit readback mismatch"));
-            }
+            return Err(Error::InvalidArgument("SQ2 blit readback mismatch"));
         }
         check_restart(b)?;
         b.retire(fence)?;
         b.free_bo(dst.token)?;
         b.free_bo(src.token)?;
-        Ok(Readback {
-            fence: fence.value,
-            verified_bytes: PAGE * 2,
-            command_dwords: ib.len(),
-        })
+        Ok((
+            Readback {
+                fence: fence.value,
+                verified_bytes: PAGE * 2,
+                command_dwords: ib.len(),
+            },
+            to,
+        ))
     }
 }
 
@@ -209,6 +363,6 @@ mod tests {
         assert!(emit(VA_BASE + 1, VA_BASE + PAGE as u64, &v).is_err());
         let w = emit(VA_BASE, VA_END - PAGE as u64, &v).unwrap();
         assert_eq!((w[1], w[2]), (64, 1));
-        assert_eq!(w.len(), 76);
+        assert_eq!(w.len(), 77);
     }
 }
