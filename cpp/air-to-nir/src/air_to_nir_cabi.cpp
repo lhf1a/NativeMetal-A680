@@ -265,7 +265,8 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    const bool spx = chip_id == NM_AIR_CHIP_ADRENO_680_1;
+    if (!spx && chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -276,7 +277,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    if (!info || fd_dev_gen(&ctx->dev_id) != (spx ? 6 : 7)) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -317,7 +318,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
-    opts.push_ubo_with_preamble = true;
+    // The SQ2 emitter does not promise A7xx preamble constant uploads.
+    opts.push_ubo_with_preamble = !spx;
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
     opts.storage_16bit = ctx->dev_info.props.storage_16bit;

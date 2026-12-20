@@ -11,6 +11,9 @@
 pub mod abi;
 pub mod transport;
 
+#[cfg(feature = "spx-a680")]
+pub mod spx_a680;
+
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -595,7 +598,24 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         None
     }
 
-    pub fn new(mut transport: T, address_space_generation: u64) -> Result<Self, XnuAdrenoError> {
+    pub fn new(transport: T, address_space_generation: u64) -> Result<Self, XnuAdrenoError> {
+        Self::open_checked(transport, address_space_generation, |_, info| {
+            if is_supported_adreno_chip(info.chip_id) {
+                Ok(())
+            } else {
+                Err(XnuAdrenoError::UnsupportedChip(info.chip_id))
+            }
+        })
+    }
+
+    // Keep the normal Metal device strict. Other generations must provide
+    // both a board contract and their own command emitter.
+    fn open_checked(
+        mut transport: T,
+        address_space_generation: u64,
+        validate: impl FnOnce(&NativeAdrenoAbiParams, &NativeAdrenoAbiDeviceInfo)
+            -> Result<(), XnuAdrenoError>,
+    ) -> Result<Self, XnuAdrenoError> {
         // C2-P0.1: Reject single-page 0xC0DE mailbox at open time — NativeAdrenoAbiSubmit is
         // 3104 B > 0x700 (1792 B) mailbox limit, so every mailbox submit would fail.
         if !transport.supports_submit() {
@@ -611,9 +631,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         let mut dev_info = NativeAdrenoAbiDeviceInfo::default();
         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
-        if !is_supported_adreno_chip(dev_info.chip_id) {
-            return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
-        }
+        validate(&params, &dev_info)?;
 
         let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
 

@@ -12,6 +12,8 @@
 extern "C" {
 #endif
 
+/* SQ2, not a generic A6xx target. Compiler-only, no A7xx emitter compatibility. */
+#define NM_AIR_CHIP_ADRENO_680_1    UINT32_C(0x06080001)
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
 #define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */

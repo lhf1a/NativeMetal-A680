@@ -1453,3 +1453,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
         }
     }
 }
+
+#[cfg(all(test, feature = "spx-a680"))]
+#[path = "spx_tests.rs"]
+mod spx_tests;
