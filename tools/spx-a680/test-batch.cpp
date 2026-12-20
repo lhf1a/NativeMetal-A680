@@ -4,6 +4,7 @@
 #include "../../cpp/pm4-a680/sysmem.cpp"
 #include <cassert>
 #include <vector>
+#include <memory>
 
 struct TestWire {
     NmCommandBatchHeader h{};
@@ -56,6 +57,85 @@ int main(){
         auto st=nm_command_batch_validate_opts(ptr,sizeof(w),1,0);
         if(st!=NM_EMIT_OK)return st;
         return nm::pm4::emit_gen6(ptr,w.h,l,out);};
+    // WindowServer batch topology, not a pixel replay. Keep the same BO
+    // leases and vary the number of passes and draws independently.
+    {
+        struct LargeWire {
+            NmCommandBatchHeader header;
+            NmResourceDescriptor resources[5];
+            NmCommandRecord cmds[4097];
+            decltype(w.pd) data;
+        };
+        auto large=[&](unsigned np,unsigned nd,unsigned nc,unsigned budget,unsigned fault){
+            auto z=std::make_unique<LargeWire>();
+            auto &lh=z->header;lh=w.h;z->data=w.pd;
+            std::copy_n(w.rs,5,z->resources);
+            lh.total_bytes=sizeof(*z);
+            lh.resources_offset=offsetof(LargeWire,resources);
+            lh.commands_offset=offsetof(LargeWire,cmds);
+            lh.payload_offset=offsetof(LargeWire,data);
+            lh.payload_bytes=sizeof(z->data);
+            lh.relocs_offset=lh.fences_offset=lh.total_bytes;
+            lh.command_count=nc;lh.commands_bytes=nc*sizeof(w.c[0]);
+            unsigned pos=0;
+            assert(np && nd>=np && nc>=2*np+3*nd && nc<=4097);
+            for(unsigned pass=0;pass<np;++pass){
+                z->cmds[pos++]=w.c[0];
+                const unsigned end=(pass+1)*nd/np;
+                for(unsigned draw=pass*nd/np;draw<end;++draw){
+                    z->cmds[pos++]=w.c[1];
+                    z->cmds[pos++]=w.c[2];
+                    z->cmds[pos++]=w.c[3];
+                }
+                z->cmds[pos++]=w.c[4];
+            }
+            // Remaining wire slots are NOP, not invented client data.
+            assert(pos<=nc);
+            if(fault==1)z->cmds[pos-1]=w.c[0]; // nested begin
+            if(fault==2)z->cmds[0].payload_bytes=sizeof(w.pd.rp)-1;
+            if(fault==3)z->cmds[pos-1]={}; // missing end
+            if(fault==4)z->cmds[pos-2].inline_args[2]=0; // late invalid instance count
+            if(fault==5){z->cmds[0]={};z->cmds[0].opcode=NM_CMD_BIND_COMPUTE_PIPELINE;}
+            const auto *ptr=reinterpret_cast<const uint8_t *>(z.get());
+            auto lim=l;lim.max_dwords_per_ib=budget;
+            assert(nm_command_batch_validate_opts(ptr,sizeof(*z),1,0)==NM_EMIT_OK);
+            auto status=nm::pm4::emit_gen6(ptr,lh,lim,out);
+            printf("passes=%u draws=%u commands=%u cap=%u fault=%u rc=%d words=%zu segments=%zu\n",
+                   np,nd,nc,budget,fault,int(status),out.words.size(),out.segments.size());
+            if(status!=NM_EMIT_OK){
+                assert(out.words.empty()&&out.segments.empty());
+                return int(status);
+            }
+            assert(out.words.size()<=budget&&out.words.size()<=262144&&out.segments.size()==1);
+            assert(out.segments[0].word_count==out.words.size());
+            unsigned drawPackets=0;
+            for(size_t j=0;j<out.words.size();){
+                uint32_t op=out.words[j++];
+                assert((op>>28)==7||(op>>28)==4);
+                unsigned n=(op>>28)==7 ? op&0x3fffu : op&127u;
+                assert(n<=out.words.size()-j);
+                if(op==pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3))++drawPackets;
+                j+=n;
+            }
+            assert(drawPackets==nd);
+            return int(status);
+        };
+        constexpr unsigned desktop=1000000;
+        int failed=0;
+        for(const auto &v : std::vector<std::array<unsigned,3>>{
+             {32,32,160},{33,33,165},{1,256,770},{1,257,773},
+             {43,214,1532},{56,283,1926},{86,322,2320},{42,208,1391}}){
+            failed+=large(v[0],v[1],v[2],desktop,0)!=NM_EMIT_OK;
+        }
+        assert(large(32,32,160,1024,0)!=NM_EMIT_OK);
+        assert(large(1,500,1502,desktop,0)==NM_EMIT_OK);
+        assert(large(1,600,1802,desktop,0)!=NM_EMIT_OK);
+        assert(large(1,1,4096,desktop,0)==NM_EMIT_OK);
+        assert(large(1,1,4097,desktop,0)==NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        for(unsigned f=1;f<=5;++f)assert(large(2,2,10,desktop,f)==NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        if(failed)return 79;
+        puts("Gen6 pass and draw budgets; late failure atomicity PASS");
+    }
     // Reproduce the direct UBO release used by the Metal planner. Draw
     // twice in one pass: an omitted binding must not alias a previous slot.
     {
@@ -318,7 +398,10 @@ int main(){
     assert(run()==NM_EMIT_OK && out.words.size()>900 && out.segments.size()==1);
     auto draws=[&](){return std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3));};
     assert(draws()==2);
-    l.max_dwords_per_ib=512;reject();l.max_dwords_per_ib=16384;
+    l.max_dwords_per_ib=512;
+    // Keep this existing failure observable to clients, including its code.
+    assert(run()==NM_EMIT_ERR_UNSUPPORTED_FEATURE&&out.words.empty()&&out.segments.empty());
+    l.max_dwords_per_ib=16384;
     for(int i=0;i<6;++i)w.c[6+i]=w.c[i];
     resize(12);assert(run()==NM_EMIT_OK && draws()==4);
     c.load_action=NM_LOAD_ACTION_CLEAR;

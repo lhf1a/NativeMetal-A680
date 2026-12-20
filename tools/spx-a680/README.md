@@ -192,8 +192,10 @@ an image on the basis of structural bundle checks or visible client windows.
   The initial triangle emitter remains an independent reference. The regular
   NMCB path supports bounded triangle lists/strips, indexed draws, VFD, UBO
   and texture tables, separate RGB/alpha factors and operations, scissor
-  and viewport, clear/load/store and color feedback. The per-IB caps are
-  256 draws, 32 passes and 4096 commands, not performance guarantees.
+  and viewport, clear/load/store and color feedback. Passes and draws share the
+  4096-command budget and one bounded IB (at most 262144 DWORDs, or less
+  when requested by the caller). A late rejection publishes no segment.
+  Host tests model the counts from WindowServer, not its actual pixels.
   One linear BGRA8/RGBA8Unorm target (at most 4096 per dimension), optional
   D32Float tiled depth, one sample. No MRT, stencil, general UBWC 3 rendering
   or A7xx UBWC 4. The UBWC smoke path is separate.

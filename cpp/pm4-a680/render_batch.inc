@@ -39,7 +39,10 @@ bool vertex_input(Stream &s,const NmVertexInputPayload &v,const Check &resource)
     return s.good;
 }
 
-constexpr uint32_t MaxDraws=256, MaxPasses=32, MaxCommands=4096;
+// Passes and draws are records in the same bounded command table. A
+// desktop transaction can exceed 32 passes and 256 draws without filling
+// the IB. Keep the command/resource limits and check every emitted word.
+constexpr uint32_t MaxCommands=4096;
 constexpr uint32_t MaxPixels=4096;
 bool color_format(uint32_t fmt) {return render_format(fmt).bytes!=0;}
 bool set_blend(Pipeline &p,const NmRenderPipelinePayload &rp) {
@@ -408,7 +411,9 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         switch(cmd.opcode){
         case NM_CMD_BEGIN_PASS:{
             NmRenderPassBeginPayload rp{};
-            if(active||!get(rp)||++passes>MaxPasses)return deny("begin");
+            if(active)return deny("nested begin");
+            if(!get(rp))return deny("short begin");
+            ++passes;
             const auto &c=rp.colors[0];
             format=c.pixel_format;layout=c.layout;mode=rp.render_mode;
             if(log)std::fprintf(stderr,"SPX RT %ux%u pitch=%u fmt=%u layout=%u mode=%u load=%u store=%u samples=%u\n",
@@ -565,7 +570,8 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             const uint32_t baseInstance=hi(a[indexed?3:2]);
             if(!vs||!fs||(prim!=NM_PRIM_TRIANGLE_LIST&&prim!=NM_PRIM_TRIANGLE_STRIP)||
                count<3||count>1048576||first>1048576-count||!instances||instances>4096||
-               baseInstance>1048576-instances||++draws>MaxDraws)return deny("draw");
+               baseInstance>1048576-instances)return deny("draw");
+            ++draws;
             uint32_t indexSize=0;
             bool restart=true;
             if(indexed){
