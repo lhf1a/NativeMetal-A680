@@ -1,7 +1,7 @@
 # Surface Pro X SQ2 — NativeMetal ARM64 bring-up
 
 This is a **user-mode driver prototype**, not a replacement for the installed Metal plugin.
-It builds a thin macOS 27 library or one standalone test per invocation, never a boot image. The normal Metal device path
+The build outputs are diagnostic only, never a boot image. The normal Metal device path
 still accepts only supported A7xx devices. Nothing registers an A680 MTLDevice or sends
 the upstream A740 render IBs to a different generation.
 
@@ -109,14 +109,43 @@ Do not copy this tool into a boot payload.
   runner passed 4 write/copy, 4 pitched BGRA8 and 7 compute submissions on
   this boot, each checking all 8192 bytes. WindowServer PID remained 167.
   This is not a long-duration or multi-board result.
-- 139 workspace tests passed, including 10 focused tests. The in-memory peer
+- At the offscreen checkpoint, 139 workspace tests passed, including 10 focused tests. The in-memory peer
   models the transfers only; the compute unit tests check packets, descriptors
   and expected bytes, not GPU execution.
-- No general compute pipeline, SYSMEM draw/restore, render targets, tiled/UBWC
-  layouts, IOSurface import, compositor presentation, or A680 Metal bundle is
-  certified. Keep the A7xx frontend gate intact. Next test: a private linear
-  SYSMEM render target, clear and a triangle with reference-pixel checks
-  before any IOSurface, DPU or system-plugin integration.
+
+## SPX native graphics / bundle checkpoint
+
+The port follows UniXNU Adreno740 (kernel ABI) + NativeMetal (userspace).
+Use the NFS port entry `python3 -B scripts/spx-graphics.py status` to compare
+the actual board fork and reference gitlinks; these are not interchangeable.
+After both space checks, `build` on the Mac calls `build-bundle.py`. It compiles
+the real Objective-C++ frontend, Rust FFI, command planner, Mesa compiler
+libraries, PM4 and AIR translation units directly for plain arm64. No PAC
+conversion, host mock or Vulkan runtime. The 4 KiB signed diagnostic MH_BUNDLE
+and small window client belong only in the empty `next` slot.
+
+Hardware evidence on §33, 26C5035r (2026-12-20):
+
+* `spx-window BUNDLE --device` invokes the actual V2 backend constructor.
+  It returned -2/null (client status 78). This is a hard release blocker:
+  the default backend is A7xx only, not a portable A6xx command emitter.
+* `--linear` and `--ubwc` use a separate test entry in the same loaded image.
+  An A6xx 2D pass clears four bands. The second case uses a private, single
+  mip UBWC 3 image and resolves to a linear, locked BGRA8 IOSurface.
+  Each result passed 32,768 pixel comparisons after unlock and relock.
+  Never send compressed pixels directly to the SPX display controller.
+* The app child receives only the IOSurface right through an unused inherited
+  Mach port slot. This isolates the system AppKit renderer from the candidate
+  plugin class. The existing WindowServer displayed both client windows;
+  23 of 24 samples per window reported visible. This is **not** a claim of
+  pixel-perfect panel capture, system plugin registration, a native desktop
+  compositor or a general render pipeline. AppKit still uses the installed
+  system graphics stack. Neither the legacy dylib nor a second renderer is
+  linked into the new plugin.
+* Next: implement the A680 render pipeline state and guarded VS/FS SYSMEM
+  draw/restore path, then route the actual Metal frontend and validate
+  IOSurface ownership/retirement under compositor load. Do not add A680
+  to the A7xx allowlist, bypass the device gate, or publish test artifacts.
 
 Upstream: [NativeMetal](https://github.com/UniXNU/NativeMetal) and the
 [UniXNU GPU porting guide](https://unixnu.com/porting/gpu). This fork is independent;

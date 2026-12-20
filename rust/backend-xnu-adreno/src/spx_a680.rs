@@ -366,3 +366,7 @@ mod tests {
         assert_eq!(w.len(), 77);
     }
 }
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "spx_surface.rs"]
+mod surface;

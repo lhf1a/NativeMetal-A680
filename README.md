@@ -7,8 +7,10 @@ not arm64e post-processing.** [Build, tests and current limits](tools/spx-a680/R
 实机基线：Surface Pro X / Adreno 680.1，macOS 27.3 (26C5035r)，§33
 `spx-nvme-dma=0x17b`。独立用户态程序已经验证 AIR → NIR → IR3、带保护区的
 GPU 写入与跨行复制，以及固定的 `scale_and_offset` 计算着色器。详见上方构建说明。
-**尚不能切换系统桌面。** 没有面向 A680 的完整渲染、IOSurface 呈现或可安装的
-`Metal.bundle`，不可将 A680 加进 A740/A750 的通用设备白名单。
+纯原生 `NativeAdrenoMetal.bundle` 诊断构建现已在 A680.1 上加载。A6xx 二维色带绘制、
+UBWC 3 私有目标解压到 IOSurface，以及跨进程将同一 IOSurface 交给可见窗口均已实测。
+**不是桌面替换版**：`nm_v2_device_create=-2`。A6xx 通用绘制和 PSO 未就绪；
+不允许调用 A7xx 发射器替代，也不允许链接 Turnip 兜底。
 
 ## Upstream project
 
