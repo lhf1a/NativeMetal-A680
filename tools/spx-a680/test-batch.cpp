@@ -17,6 +17,7 @@ struct TestWire {
         NmRenderPipelineExt2Payload x{};
     } pd;
     NmVertexInputPayload vb{};
+    NmFsPrefetchPayload pf{};
 };
 int main(){
     TestWire w{};
@@ -27,7 +28,7 @@ int main(){
     h.address_space_generation=1;h.command_count=5;h.resource_count=4;
     h.resources_offset=offsetof(TestWire,rs);h.resources_bytes=4*sizeof(w.rs[0]);
     h.commands_offset=offsetof(TestWire,c);h.commands_bytes=h.command_count*sizeof(*w.c);
-    h.payload_offset=offsetof(TestWire,pd);h.payload_bytes=sizeof(w.pd)+sizeof(w.vb);
+    h.payload_offset=offsetof(TestWire,pd);h.payload_bytes=sizeof(w.pd)+sizeof(w.vb)+sizeof(w.pf);
     h.relocs_offset=h.fences_offset=h.total_bytes;
     uint64_t addresses[]={rt,vs,fs,desc};
     for(int i=0;i<4;i++){
@@ -145,6 +146,76 @@ int main(){
         p.psize_loc=27;reject();p.psize_loc=24;reject();p.psize_loc=255;reject();
         w=save;
         puts("Gen6: reset VFD at bind, PSIZE PC/VPC agreement + 3 rejects PASS");
+    }
+    // SkyLight SimpleTextureFragment: a bindless prefetch precedes the
+    // textured quad. Check Gen6 packing, not the distinct A7xx bit layout.
+    {
+        auto save=w;
+        auto &pf=w.pf;
+        pf.count=1;
+        auto &q=pf.cmds[0];
+        q.samp_id=1;q.tex_id=1;q.samp_bindless_id=0;q.tex_bindless_id=1;
+        q.dst=4;q.wrmask=15;q.bindless=1;q.cmd=1;
+        p.vs_instrlen=1;p.fs_instrlen=1;p.vs_full_regs=5;p.fs_full_regs=2;
+        p.vpc_stride=6;p.pos_loc=2;p.num_nonpos_var=2;p.vs_vpc_dst[0]=0x200;
+        w.pd.link.varmask[0]=3;
+        for(auto &reg:w.pd.link.fs_ij_regid)reg=252;
+        w.pd.link.fs_ij_regid[0]=0;
+        w.c[7]=w.c[4];w.c[4]=w.c[3];w.c[5]=w.c[1];w.c[6]=w.c[3];
+        w.c[3]={};w.c[3].opcode=NM_CMD_SET_FS_PREFETCH;
+        w.c[3].payload_bytes=sizeof(pf);w.c[3].payload_offset=offsetof(TestWire,pf)-offsetof(TestWire,pd);
+        w.c[2].inline_args[0]=1;w.c[2].inline_args[2]=128;
+        h.command_count=8;h.commands_bytes=8*sizeof(w.c[0]);
+        const int sky=run();
+        printf("SkyLight prefetch rc=%d words=%zu segments=%zu\n",sky,out.words.size(),out.segments.size());
+        if(sky!=NM_EMIT_OK)return 78;
+        // Expect preload exactly once and then an explicit reset on bind.
+        unsigned loads=0,resets=0,indices=0;
+        for(size_t j=0;j<out.words.size();){
+            uint32_t word=out.words[j++];
+            unsigned n=(word>>28)==7?word&0x3fff:word&127;
+            assert(n<=out.words.size()-j);
+            if(word==pm4_pkt4_hdr(REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,2)){
+                assert((out.words[j]&7)==1);
+                assert(out.words[j+1]==((1u<<7)|(1u<<11)|(4u<<16)|(15u<<22)|(1u<<28)|(1u<<29)));
+                loads++;
+            }
+            if(word==pm4_pkt4_hdr(REG_A6XX_SP_PS_INITIAL_TEX_INDEX_CMD(0),1)){
+                assert(out.words[j]==65536);indices++;
+            }
+            if(word==pm4_pkt4_hdr(REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,1)){
+                assert((out.words[j]&7)==0);resets++;
+            }
+            j+=n;
+        }
+        assert(loads==1&&indices==1&&resets==1);
+        pf.count=5;reject();pf.count=1;
+        q.tex_id=32;reject();q.tex_id=1;
+        q.samp_id=16;reject();q.samp_id=1;
+        q.bindless=0;reject();q.bindless=1;
+        q.wrmask=0;reject();q.wrmask=15;
+        q.tex_bindless_id=64;reject();q.tex_bindless_id=1;
+        w.c[2].inline_args[0]=0;reject();w.c[2].inline_args[0]=1;
+        q.cmd=7;reject();q.cmd=1;
+        c.load_action=NM_LOAD_ACTION_CLEAR;
+        c.clear_value[0]=0x3f000000u;
+        for(unsigned fmt:{NM_FMT_RGBA8_UNORM_SRGB,NM_FMT_BGRA8_UNORM_SRGB,NM_FMT_RGBA16_FLOAT,
+                          NM_FMT_RGB10A2_UNORM,NM_FMT_BGR10A2_UNORM}){
+            c.pixel_format=p.mrt0_format=fmt;
+            bool f16=fmt==NM_FMT_RGBA16_FLOAT;
+            bool srgb=fmt==NM_FMT_RGBA8_UNORM_SRGB||fmt==NM_FMT_BGRA8_UNORM_SRGB;
+            bool bgr=fmt==NM_FMT_BGRA8_UNORM_SRGB||fmt==NM_FMT_BGR10A2_UNORM;
+            c.stride_bytes=f16?Pitch*2:Pitch;
+            c.size_bytes=w.rs[0].gpu_addr.size_bytes=c.stride_bytes*Height;
+            assert(run()==NM_EMIT_OK);
+            auto i=std::find(out.words.begin(),out.words.end(),pm4_pkt4_hdr(REG_A6XX_RB_A2D_CLEAR_COLOR_DW0,4));
+            assert(i!=out.words.end()&&i[bgr?3:1]==(srgb?188u:0x3800u));
+            auto g=std::find(out.words.begin(),out.words.end(),pm4_pkt4_hdr(REG_A6XX_RB_SRGB_CNTL,1));
+            assert(g!=out.words.end()&&bool(g[1]&1)==srgb);
+            if(f16){c.stride_bytes=Pitch;reject();c.stride_bytes=Pitch*2;}
+        }
+        puts("Gen6 prefetch+reset, 5 color formats, 9 rejects PASS");
+        w=save;
     }
     c.layout=NM_LAYOUT_UBWC_4;reject();c.layout=NM_LAYOUT_LINEAR;
     p.blend_enable=1;p.src_rgb_factor=NM_BLEND_SRC1_ALPHA;reject();

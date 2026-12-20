@@ -27,6 +27,11 @@ inline bool currentProcess() {
 }
 
 constexpr bool usesFP16(MTLPixelFormat format, bool compositor = currentProcess()) {
+#ifdef NM_SPX_GEN6
+    // The compositor also requests private BGR10_XR (554). Only its
+    // private 2D path can choose FP16; no packed IOSurface reinterpretation.
+    if(compositor && format == MTLPixelFormatBGR10_XR) return true;
+#endif
     return compositor && format == MTLPixelFormatBGRA10_XR;
 }
 

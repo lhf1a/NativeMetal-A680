@@ -41,7 +41,7 @@ bool vertex_input(Stream &s,const NmVertexInputPayload &v,const Check &resource)
 
 constexpr uint32_t MaxDraws=256, MaxPasses=32, MaxCommands=4096;
 constexpr uint32_t MaxPixels=4096;
-bool color_format(uint32_t fmt) {return fmt==NM_FMT_BGRA8_UNORM || fmt==NM_FMT_RGBA8_UNORM;}
+bool color_format(uint32_t fmt) {return render_format(fmt).bytes!=0;}
 bool set_blend(Pipeline &p,const NmRenderPipelinePayload &rp) {
     if(rp.color_write_mask>15 || rp.blend_enable>1)return false;
     p.mask=rp.color_write_mask;
@@ -118,26 +118,39 @@ void invalidate(Stream &s){
 }
 bool clear_color(Stream &s,const Frame &fb,uint64_t va,uint64_t done,const uint32_t *bits) {
     const bool depth=fb.format==NM_FMT_DEPTH32_FLOAT;
+    const auto color=render_format(fb.format);
+    const bool half=color.hw==FMT6_16_16_16_16_FLOAT;
+    const bool ten=color.hw==FMT6_10_10_10_2_UNORM_DEST;
+    if(!depth&&!color.bytes)return false;
     uint32_t col[4]{};
     for(int i=0;i<4;i++){
         auto f=std::bit_cast<float>(bits[i]);
         if(!std::isfinite(f))return false;
-        col[i]=uint32_t(std::lround(std::clamp(f,0.f,1.f)*255.f));
+        if(half||ten){
+            // RB_A2D accepts half lanes for both FP16 and normalized 10:10:10:2.
+            const float val=ten?std::clamp(f,0.f,1.f):f;
+            col[i]=std::bit_cast<uint16_t>(static_cast<_Float16>(val));
+        }else{
+            f=std::clamp(f,0.f,1.f);
+            if(color.srgb&&i<3)
+                f=f<=0.0031308f?12.92f*f:1.055f*std::pow(f,1.f/2.4f)-0.055f;
+            col[i]=uint32_t(std::lround(f*255.f));
+        }
     }
     if(depth) {
         const float z=std::bit_cast<float>(bits[0]);
         if(!std::isfinite(z)||z<0 || z>1)return false;
         col[0]=bits[0];col[1]=col[2]=col[3]=0;
     }
-    if(fb.format==NM_FMT_BGRA8_UNORM)std::swap(col[0],col[2]);
-    const auto fmt=depth?FMT6_32_FLOAT:FMT6_8_8_8_8_UNORM;
-    const auto ifmt=depth?R2D_FLOAT32:R2D_UNORM8;
+    if(color.swap==WXYZ)std::swap(col[0],col[2]);
+    const auto fmt=depth?FMT6_32_FLOAT:color.hw;
+    const auto ifmt=depth?R2D_FLOAT32:(half||ten)?R2D_FLOAT16:R2D_UNORM8;
     s.cmd(CP_WAIT_FOR_IDLE,{});s.cmd(CP_SET_MARKER,{12});
     s.reg(RB_CCU_CNTL(A6XX,.color_offset=4*65536));
     s.reg(A6XX_RB_A2D_PIXEL_CNTL());
     s.reg(A6XX_RB_A2D_BLT_CNTL(.solid_color=true,.color_format=fmt,.mask=15,.ifmt=ifmt));
     s.reg(GRAS_A2D_BLT_CNTL(A6XX,.solid_color=true,.color_format=fmt,.mask=15,.ifmt=ifmt));
-    s.reg(SP_A2D_OUTPUT_INFO(A6XX,.color_format=fmt,.mask=15));
+    s.reg(SP_A2D_OUTPUT_INFO(A6XX,.half_precision=half,.color_format=ten?FMT6_16_16_16_16_FLOAT:fmt,.mask=15));
     s.reg(A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format=fmt,.tile_mode=depth?TILE6_3:TILE6_LINEAR));
     s.address(REG_A6XX_RB_A2D_DEST_BUFFER_BASE,va);
     s.reg(A6XX_RB_A2D_DEST_BUFFER_PITCH(fb.pitch));
@@ -232,8 +245,19 @@ namespace nm::pm4 {
 NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                        const IbLimits &limits,SegmentedBatch &out) {
     out={};
-    auto deny=[](const char *reason){
+    uint32_t ci=0,op=0,format=0,mode=0,layout=0;
+    auto deny=[&](const char *reason){
         std::fprintf(stderr,"SPX Gen6 unsupported: %s\n",reason);
+#if defined(__APPLE__) && defined(NM_SPX_GEN6)
+        // WindowServer has no terminal. Keep the first errors queryable
+        // without exposing buffer contents, pointers, or render data.
+        static std::atomic<unsigned> reports{0};
+        if(reports.fetch_add(1,std::memory_order_relaxed)<24)
+            os_log_error(OS_LOG_DEFAULT,"SPX Gen6 refused %{public}s ci=%u op=%u fmt=%u layout=%u mode=%u cmds=%u fences=%u",
+                         reason,ci,op,format,layout,mode,h.command_count,h.fence_count);
+#else
+        (void)ci;(void)op;(void)format;(void)layout;(void)mode;
+#endif
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     };
     const uint64_t done=limits.lrz_scratch_va;
@@ -321,6 +345,7 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
         if(!s.good)return NM_EMIT_ERR_OUT_OF_CAPACITY;
         NmCommandRecord cmd{};
         std::memcpy(&cmd,bytes+h.commands_offset+size_t(i)*sizeof(cmd),sizeof(cmd));
+        ci=i;op=cmd.opcode;
         const uint8_t *payload=bytes+h.payload_offset+cmd.payload_offset;
         auto get=[&](auto &v){if(cmd.payload_bytes<sizeof(v))return false;
             std::memcpy(&v,payload,sizeof(v));return true;};
@@ -337,16 +362,16 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             if(!get(c)||!color_format(c.pixel_format)||c.tex_layout!=NM_LAYOUT_LINEAR||
                !c.tex_width||c.tex_width>MaxPixels||!c.tex_height||c.tex_height>MaxPixels||
                uint64_t(c.origin_x)+c.copy_width>c.tex_width||uint64_t(c.origin_y)+c.copy_height>c.tex_height||
-               c.tex_bytes_per_row<c.tex_width*4||!c.copy_height||!c.copy_width)return deny("copy extent");
-            const uint64_t offset=uint64_t(c.origin_y)*c.tex_bytes_per_row+uint64_t(c.origin_x)*4;
-            const uint64_t size=uint64_t(c.copy_height-1)*c.tex_bytes_per_row+c.copy_width*4;
+               c.tex_bytes_per_row<c.tex_width*render_format(c.pixel_format).bytes||!c.copy_height||!c.copy_width)return deny("copy extent");
+            const uint64_t offset=uint64_t(c.origin_y)*c.tex_bytes_per_row+uint64_t(c.origin_x)*render_format(c.pixel_format).bytes;
+            const uint64_t size=uint64_t(c.copy_height-1)*c.tex_bytes_per_row+c.copy_width*render_format(c.pixel_format).bytes;
             if(offset+size>c.tex_size_bytes || c.tex_va>UINT64_MAX-offset)return deny("copy size");
             const uint64_t t=c.tex_va+offset;
             const bool read=cmd.opcode==NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
             if(log)std::fprintf(stderr,"Gen6 copy %ux%u bufPitch=%u texPitch=%u texSize=%llu read=%d\n",
                  c.copy_width,c.copy_height,c.buf_bytes_per_row,c.tex_bytes_per_row,
                  (unsigned long long)c.tex_size_bytes,int(read));
-            if(!copy(read?t:c.buf_va,read?c.buf_va:t,c.copy_width*4,c.copy_height,
+            if(!copy(read?t:c.buf_va,read?c.buf_va:t,c.copy_width*render_format(c.pixel_format).bytes,c.copy_height,
                      read?c.tex_bytes_per_row:c.buf_bytes_per_row,read?c.buf_bytes_per_row:c.tex_bytes_per_row))
                 return deny("copy mapping");
             continue;
@@ -357,15 +382,16 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             NmRenderPassBeginPayload rp{};
             if(active||!get(rp)||++passes>MaxPasses)return deny("begin");
             const auto &c=rp.colors[0];
+            format=c.pixel_format;layout=c.layout;mode=rp.render_mode;
             if(log)std::fprintf(stderr,"SPX RT %ux%u pitch=%u fmt=%u layout=%u mode=%u load=%u store=%u samples=%u\n",
                 rp.render_width,rp.render_height,c.stride_bytes,c.pixel_format,c.layout,rp.render_mode,c.load_action,c.store_action,rp.sample_count);
             const uint64_t extent=uint64_t(c.stride_bytes)*c.height;
             if(rp.color_count!=1||rp.has_depth_stencil>1||rp.render_mode!=NM_RENDER_MODE_SYSMEM||
                !rp.render_width||!rp.render_height||rp.sample_count!=1||!color_format(c.pixel_format)||
                c.layout!=NM_LAYOUT_LINEAR||c.width<rp.render_width||c.height<rp.render_height||
-               c.width>MaxPixels||c.height>MaxPixels||c.stride_bytes<c.width*4||c.stride_bytes%64||
+               c.width>MaxPixels||c.height>MaxPixels||c.stride_bytes<c.width*render_format(c.pixel_format).bytes||c.stride_bytes%64||
                c.stride_bytes>65536||extent>c.size_bytes||c.load_action>NM_LOAD_ACTION_CLEAR||
-               c.store_action!=NM_STORE_ACTION_STORE||!resource(c.va,extent,64,true))return deny("linear attachment");
+               c.store_action>NM_STORE_ACTION_STORE||!resource(c.va,extent,64,true))return deny("linear attachment");
             fb={rp.render_width,rp.render_height,c.stride_bytes,c.pixel_format};
             depth={};vertex={};
             if(rp.has_depth_stencil){
@@ -435,6 +461,17 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                           unsigned(p.vsScratch.wave),unsigned(p.psScratch.wave));
             }
             vs=rp.vs_va;fs=rp.fs_va;break;
+        }
+        case NM_CMD_SET_FS_PREFETCH:{
+            NmFsPrefetchPayload q{};
+            if(!vs||cmd.payload_bytes!=sizeof(q)||!get(q)||q.count>4||
+               q.ij_write_disable>1||q.end_of_quad>1||q.reserved)return deny("prefetch payload");
+            for(unsigned i=0;i<q.count;++i){
+                const auto &c=q.cmds[i];
+                if(c.reserved||!valid_prefetch_cmd(c,c.cmd))return deny("prefetch command");
+            }
+            p.prefetch=q;
+            break;
         }
         case NM_CMD_SET_GRAPHICS_BINDLESS:{
             if(a[0]>1 || !resource(a[1],std::max<uint64_t>(a[2],a[0]?64:128),64))return deny("descriptor allocation");
@@ -513,6 +550,11 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             framebuffer(s,rt,fb,p);
             depth.bind(s);
             p.fragment_table=table[1];
+            for(unsigned i=0;i<p.prefetch.count;++i){
+                const auto &c=p.prefetch.cmds[i];
+                const unsigned maxSlot=std::max(c.tex_bindless_id,c.samp_bindless_id);
+                if(!resource(table[1],64ull*(1u+maxSlot),64))return deny("prefetch table");
+            }
             program(s,p,vs,fs,table[0]);
             if(log)std::fprintf(stderr,"Gen6 draw=%u vfd=%u psize=%u stride=%u indexed=%d\n",
                          draws,vertex.attr_count,p.link.psize_loc,p.link.stride_in_vpc,int(indexed));

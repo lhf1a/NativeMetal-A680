@@ -9758,7 +9758,11 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 #include "NativeMetalXR10Board.h"
 #endif
 #ifndef NM_V2_ADVERTISE_EXTENDED_XR10
+#ifdef NM_SPX_GEN6
+#define NM_V2_ADVERTISE_EXTENDED_XR10 0
+#else
 #define NM_V2_ADVERTISE_EXTENDED_XR10 TARGET_OS_OSX
+#endif
 #endif
 #ifndef NM_V2_XR10_PANEL_LAYOUT
 #define NM_V2_XR10_PANEL_LAYOUT nullptr
@@ -45405,13 +45409,20 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (descriptor.depthAttachmentPixelFormat!=MTLPixelFormatInvalid &&
              descriptor.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float) ||
             descriptor.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid ||
-            (color.pixelFormat!=MTLPixelFormatBGRA8Unorm && color.pixelFormat!=MTLPixelFormatRGBA8Unorm) ||
+            (color.pixelFormat!=MTLPixelFormatBGRA8Unorm && color.pixelFormat!=MTLPixelFormatRGBA8Unorm &&
+             color.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB && color.pixelFormat!=MTLPixelFormatRGBA8Unorm_sRGB &&
+             color.pixelFormat!=MTLPixelFormatRGBA16Float && color.pixelFormat!=MTLPixelFormatRGB10A2Unorm &&
+             color.pixelFormat!=MTLPixelFormatBGR10A2Unorm && !nm_v2_xr10::usesFP16(color.pixelFormat)) ||
             (color.blendingEnabled && (color.sourceRGBBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
              color.sourceAlphaBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
              color.destinationRGBBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
              color.destinationAlphaBlendFactor>MTLBlendFactorOneMinusDestinationAlpha)) ||
             !vsFn->_hasAirCompiled || !fsFn->_hasAirCompiled ||
             !nm_spx_validate_stages(&vsFn->_airCompiled,&fsFn->_airCompiled)) {
+            nm_v2_oslog_err("SPX PSO rejected fmt=%u samples=%u z=%u s=%u blend=%d attrs=%u prefetch=%u",
+                unsigned(color.pixelFormat),unsigned(reqSampleCount),unsigned(descriptor.depthAttachmentPixelFormat),
+                unsigned(descriptor.stencilAttachmentPixelFormat),int(color.blendingEnabled),unsigned(attrCount),
+                unsigned(fsFn->_fsPrefetch.count));
             if(error)*error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported A680 SYSMEM pipeline");
             return nil;
         }

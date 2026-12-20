@@ -12,6 +12,10 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#if defined(__APPLE__) && defined(NM_SPX_GEN6)
+#include <os/log.h>
+#include <atomic>
+#endif
 
 namespace {
 constexpr uint32_t Width=256, Height=128, Pitch=Width*4, Bytes=Pitch*Height;
@@ -20,6 +24,14 @@ constexpr uint32_t Invalid=0xfc;
 constexpr uint32_t lo(uint64_t x) { return uint32_t(x); }
 constexpr uint32_t hi(uint64_t x) { return uint32_t(x>>32); }
 
+// Gen6 initial texture instructions have different field widths from A7xx.
+// A prefetch is part of the shader, never an optional draw optimization.
+template<class T>
+bool valid_prefetch_cmd(const T &c,unsigned cmd) {
+    return c.src<=127&&c.samp_id<16&&c.tex_id<32&&c.dst<64&&c.wrmask&&c.wrmask<=15&&
+           c.half_precision<=1&&c.bindless==1&&c.samp_bindless_id<256&&c.tex_bindless_id<256&&
+           cmd>=TEX_PREFETCH_SAM&&cmd<=TEX_PREFETCH_GATHER4A;
+}
 struct Pipeline {
     NmAirVsFsLinkage link{};
     uint32_t vs_full, ps_full, vertex_id, color_id;
@@ -32,6 +44,7 @@ struct Pipeline {
     uint32_t instance_id=Invalid;
     uint32_t mask=15;
     bool blend=false,fetch=false,lateZ=false,eoq=false;
+    NmFsPrefetchPayload prefetch{};
     spx680::Scratch vsScratch{}, psScratch{};
     adreno_rb_blend_factor src_rgb=FACTOR_ONE,dst_rgb=FACTOR_ZERO;
     adreno_rb_blend_factor src_a=FACTOR_ONE,dst_a=FACTOR_ZERO;
@@ -144,7 +157,24 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     if(psp.va)s.address(REG_A6XX_SP_PS_PVT_MEM_BASE,psp.va);
     s.reg(A6XX_SP_PS_PVT_MEM_SIZE(.totalpvtmemsize=psp.perSP,.perwavememlayout=psp.wave));
     s.reg(A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset=psp.perSP));
-    s.reg(A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(.ij_write_disable=p.ij[0]==Invalid,.endofquad=p.eoq));
+    const auto &pf=p.prefetch;
+    const auto ctl=A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(.count=pf.count,
+        .ij_write_disable=p.ij[0]==Invalid,.endofquad=p.eoq||bool(pf.end_of_quad));
+    s.word(pm4_pkt4_hdr(ctl.reg,1+pf.count));s.word(lo(ctl.value));
+    for(unsigned i=0;i<pf.count;++i){
+        const auto &c=pf.cmds[i];
+        s.word(lo(SP_PS_INITIAL_TEX_LOAD_CMD(A6XX,i,.src=c.src,.samp_id=c.samp_id,
+            .tex_id=c.tex_id,.dst=c.dst,.wrmask=c.wrmask,.half=bool(c.half_precision),
+            .bindless=true,.cmd=static_cast<a6xx_tex_prefetch_cmd>(c.cmd)).value));
+    }
+    if(pf.count){
+        s.word(pm4_pkt4_hdr(REG_A6XX_SP_PS_INITIAL_TEX_INDEX_CMD(0),pf.count));
+        for(unsigned i=0;i<pf.count;++i){
+            const auto &c=pf.cmds[i];
+            s.word(lo(A6XX_SP_PS_INITIAL_TEX_INDEX_CMD(i,.samp_id=c.samp_bindless_id,
+                .tex_id=c.tex_bindless_id).value));
+        }
+    }
     s.reg(A6XX_VFD_MODE_CNTL(.vertex=true,.instance=true));
     s.reg(A6XX_VFD_CNTL_0());
     s.reg(A6XX_VFD_CNTL_1(.regid4vtx=p.vertex_id,.regid4inst=p.instance_id,.regid4primid=Invalid,.regid4viewid=Invalid));
@@ -177,17 +207,17 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     }
     s.reg(SP_REG_PROG_ID_0(A6XX,.faceregid=Invalid,.sampleid=Invalid,.samplemask=Invalid,.centerrhw=p.ij[3]));
     s.reg(SP_REG_PROG_ID_1(A6XX,.ij_persp_pixel=p.ij[0],.ij_linear_pixel=p.ij[4],
-                          .ij_persp_centroid=p.ij[2],.ij_linear_centroid=p.ij[6]));
-    s.reg(SP_REG_PROG_ID_2(A6XX,.ij_persp_sample=p.ij[1],.ij_linear_sample=p.ij[5],
+                          .ij_persp_centroid=p.ij[2],.ij_linear_centroid=p.ij[5]));
+    s.reg(SP_REG_PROG_ID_2(A6XX,.ij_persp_sample=p.ij[1],.ij_linear_sample=p.ij[6],
                           .xycoordregid=p.xy,.zwcoordregid=p.zw));
     s.reg(SP_REG_PROG_ID_3(A6XX,.linelengthregid=Invalid,.foveationqualityregid=Invalid));
     s.reg(SP_PS_WAVE_CNTL(A6XX,.threadsize=wave,.varyings=vary));
     const bool needW = p.coord_mask || p.ij[3]!=Invalid;
     s.reg(GRAS_CL_INTERP_CNTL(A6XX,.ij_persp_pixel=p.ij[0]!=Invalid,.ij_persp_centroid=p.ij[2]!=Invalid,
-        .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[6]!=Invalid,
+        .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[5]!=Invalid,
         .coord_mask=p.coord_mask,.centerrhw=p.ij[3]!=Invalid));
     s.reg(A6XX_RB_INTERP_CNTL(.ij_persp_pixel=p.ij[0]!=Invalid,.ij_persp_centroid=p.ij[2]!=Invalid,
-        .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[6]!=Invalid,
+        .ij_linear_pixel=p.ij[4]!=Invalid||needW,.ij_linear_centroid=p.ij[5]!=Invalid,
         .coord_mask=p.coord_mask,.interp_en=vary));
     s.reg(A6XX_RB_PS_INPUT_CNTL());s.reg(A6XX_RB_PS_SAMPLEFREQ_CNTL());
     s.reg(GRAS_LRZ_PS_INPUT_CNTL(A6XX));s.reg(A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL());
@@ -212,6 +242,26 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
           .state_block=SB6_FS_SHADER,.num_unit=std::min(p.ps_blocks,spx680::InstructionCache)).value),lo(frag),hi(frag)});
 }
 
+// Render view, shared by the attachment validator, MRT state, copies and clears.
+// Byte width is always the physical representation, not the Metal enum number.
+struct RenderFormat {
+    a6xx_format hw;
+    a3xx_color_swap swap;
+    unsigned bytes;
+    bool srgb;
+};
+constexpr RenderFormat render_format(uint32_t f) {
+    switch(f){
+    case NM_FMT_RGBA8_UNORM:return {FMT6_8_8_8_8_UNORM,WZYX,4,false};
+    case NM_FMT_BGRA8_UNORM:return {FMT6_8_8_8_8_UNORM,WXYZ,4,false};
+    case NM_FMT_RGBA8_UNORM_SRGB:return {FMT6_8_8_8_8_UNORM,WZYX,4,true};
+    case NM_FMT_BGRA8_UNORM_SRGB:return {FMT6_8_8_8_8_UNORM,WXYZ,4,true};
+    case NM_FMT_RGBA16_FLOAT:return {FMT6_16_16_16_16_FLOAT,WZYX,8,false};
+    case NM_FMT_RGB10A2_UNORM:return {FMT6_10_10_10_2_UNORM_DEST,WZYX,4,false};
+    case NM_FMT_BGR10A2_UNORM:return {FMT6_10_10_10_2_UNORM_DEST,WXYZ,4,false};
+    default:return {FMT6_NONE,WZYX,0,false};
+    }
+}
 struct Frame {
     uint32_t width=Width,height=Height,pitch=Pitch;
     uint32_t format=NM_FMT_BGRA8_UNORM;
@@ -270,13 +320,14 @@ void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
     s.reg(A6XX_RB_MSAA_SAMPLE_POS_CNTL());s.reg(GRAS_SC_MSAA_SAMPLE_POS_CNTL(A6XX));
     s.reg(A6XX_RB_DITHER_CNTL());s.reg(SP_BLEND_CNTL(A6XX,.enable_blend=uint32_t(p.blend)));
     s.reg(A6XX_RB_BLEND_CNTL(.blend_reads_dest=uint32_t(p.blend),.sample_mask=0xffff));
-    s.reg(A6XX_RB_SRGB_CNTL());s.reg(A6XX_SP_SRGB_CNTL());
-    s.reg(GRAS_LRZ_MRT_BUFFER_INFO_0(A6XX,.color_format=FMT6_8_8_8_8_UNORM));
-    s.reg(RB_MRT_BUF_INFO(A6XX,0,.color_format=FMT6_8_8_8_8_UNORM,.color_tile_mode=TILE6_LINEAR,.color_swap=fb.format==NM_FMT_BGRA8_UNORM?WXYZ:WZYX));
+    const auto color=render_format(fb.format);
+    s.reg(A6XX_RB_SRGB_CNTL(.srgb_mrt0=color.srgb));s.reg(A6XX_SP_SRGB_CNTL(.srgb_mrt0=color.srgb));
+    s.reg(GRAS_LRZ_MRT_BUFFER_INFO_0(A6XX,.color_format=color.hw));
+    s.reg(RB_MRT_BUF_INFO(A6XX,0,.color_format=color.hw,.color_tile_mode=TILE6_LINEAR,.color_swap=color.swap));
     s.reg(A6XX_RB_MRT_PITCH(0,.rb_mrt_pitch=fb.pitch));s.reg(A6XX_RB_MRT_ARRAY_PITCH(0,.rb_mrt_array_pitch=((fb.pitch*fb.height+4095u)&~4095u)));
     s.address(REG_A6XX_RB_MRT_BASE(0),target);
     s.reg(A6XX_RB_MRT_BASE_GMEM(0,.dword=0));
-    s.reg(A6XX_SP_PS_MRT_REG(0,.color_format=FMT6_8_8_8_8_UNORM));
+    s.reg(A6XX_SP_PS_MRT_REG(0,.color_format=color.hw));
     s.reg(A6XX_RB_MRT_CONTROL(0,.color_blend_en=p.blend,.alpha_blend_en=p.blend,.component_enable=p.mask));
     s.reg(A6XX_RB_MRT_BLEND_CONTROL(0,.rgb_src_factor=p.src_rgb,.rgb_blend_opcode=p.rgb_op,
         .rgb_dest_factor=p.dst_rgb,.alpha_src_factor=p.src_a,.alpha_blend_opcode=p.a_op,.alpha_dest_factor=p.dst_a));
@@ -384,16 +435,25 @@ bool nm_spx_validate_stages(const NmAirCompiledShader *v,const NmAirCompiledShad
         }
     }
     auto deny=[](const char *what){
-        if(std::getenv("NM_SPX_TRACE_BATCH"))std::fprintf(stderr,"SPX PSO refusal: %s\\n",what);
+        if(std::getenv("NM_SPX_TRACE_BATCH"))std::fprintf(stderr,"SPX PSO refusal: %s\n",what);
         return false;
     };
     // Accept by reflected capabilities, not shader names or digests.
     if(a.chip_id!=NM_AIR_CHIP_ADRENO_680_1 || b.chip_id!=a.chip_id ||
        a.stage!=NM_AIR_STAGE_VERTEX || b.stage!=NM_AIR_STAGE_FRAGMENT ||
        a.attr_in>16 || a.vs_clip_mask || b.fs_mrt_written_mask!=1 || b.fb_fetch_mask>1 ||
-       b.num_sampler_prefetch || b.fs_fragcoord_compmask>15 ||
+       b.num_sampler_prefetch>4 || b.fs_fragcoord_compmask>15 ||
        (b.flags&(NM_AIR_REFL_DUAL_SRC_BLEND|NM_AIR_REFL_WRITES_DEPTH|NM_AIR_REFL_WRITES_SMASK|
                  NM_AIR_REFL_SAMPLE_SHADING|NM_AIR_REFL_FRAG_FACE)))return deny("pipeline");
+    if(b.num_sampler_prefetch){
+        if(b.prefetch_bary_type>=7)return deny("prefetch bary");
+        unsigned ij=b.fs_ij_regid[b.prefetch_bary_type];
+        if(ij!=Invalid&&ij!=0)return deny("prefetch coordinates");
+        for(unsigned i=0;i<b.num_sampler_prefetch;++i){
+            const auto &c=b.sampler_prefetch[i];
+            if(!valid_prefetch_cmd(c,c.tex_opc?c.tex_opc:1))return deny("prefetch command");
+        }
+    }
     for(const auto *sh:{v,f}){
         const auto &r=sh->reflection;
         if(!r.instrlen_blocks||r.instrlen_blocks>spx680::MaxBlocks||sh->ir3_byte_count<128ull*r.instrlen_blocks||

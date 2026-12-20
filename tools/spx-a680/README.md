@@ -282,3 +282,21 @@ and aggressive uniform hoisting, use one wave size, and keep AIR half types.
 No desktop release: a client-owned Metal texture passed to AppKit is not
 an exclusively native WindowServer. No system marker, firmware changes
 or desktop qualification report are produced by the tests.
+
+## SkyLight PSO and prefetch, SQ2
+
+The 0x07b boot experiment changed only NVMe parallel verification. With
+the previous native executable, WindowServer activated the Metal compositor
+but aborted on SkyLight SimpleVertex + SimpleTextureFragment. An isolated
+probe of the device's own library linked these stages and reported one
+initial texture prefetch, which the former A680 path explicitly rejected.
+Gen6 now emits the hardware load control, up to four validated bindless
+commands and index words, and resets them when the PSO changes. Use A6xx
+bit positions (not A7xx). Linear centroid and sample IDs follow ir3_bary.
+The render path handles linear BGRA/RGBA sRGB, RGB/BGR10A2 and RGBA16Float
+alongside 8-bit UNORM. Private WindowServer BGR10_XR uses the same internal
+FP16 convention as private BGRA10_XR; no new packed IOSurface interpretation.
+These changes do not declare extended XR capability or desktop acceptance.
+Require measured WindowServer stability, new boot identity, live image hash,
+GPU diagnostics, and per-build application tests. The build baseline stays
+0x17b; do not label the diagnostic 0x07b boot as 0x17b.
