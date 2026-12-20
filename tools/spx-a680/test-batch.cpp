@@ -363,7 +363,8 @@ int main(){
         puts("Gen6 direct state: bound -> zero UBO, clipped viewport, per-draw driver constants PASS");
     }
     auto ok=run();if(ok!=NM_EMIT_OK)std::fprintf(stderr,"positive control status=%d\n",int(ok));
-    assert(ok==NM_EMIT_OK&&out.words.size()==494&&out.segments.size()==1);
+    // 494 base + 15 Round 3 words (poly offset 6, point minmax/size 4, blend const 5).
+    assert(ok==NM_EMIT_OK&&out.words.size()==509&&out.segments.size()==1);
     auto reject=[&](){assert(run()!=NM_EMIT_OK);assert(out.words.empty() && out.segments.empty());};
     // Standalone Stencil8 as used by the Metal notification compositor.
     // Reuse the vertex payload area as storage for two fixed-function
@@ -897,6 +898,267 @@ int main(){
         cp.tex_layout=NM_LAYOUT_LINEAR;cp.tex_bytes_per_row=512;assert(crun()!=NM_EMIT_OK&&out.words.empty());
         w=saved;
         puts("Gen6 linear op=23: R32_UINT 1-row(bpr=0), RGBA32_FLOAT multi-row, 3 rejects PASS");
+    }
+    // Round 3: 0-color D16/D32F/S8, D32F_S8, separate stencil, dual-src, blend color,
+    // cull/depth-bias/clip-clamp/wireframe/clip-distance/point/line, extra color formats,
+    // bindless sets 2..3, FS_WRITES_DEPTH, FILL_BUFFER, CLEAR_TEXTURE, WAIT/SIGNAL_FENCE.
+    {
+        const auto saved=w;
+        // 1. 0-color depth-only (D16, D32F), stencil-only (S8), combined D32F_S8, separate stencil.
+        struct DsWire {
+            NmCommandBatchHeader h{};
+            NmResourceDescriptor rs[5]{};
+            NmCommandRecord c[6]{};
+            struct {
+                NmRenderPassBeginPayload rp{};
+                NmRenderPassAttachmentDesc sep{};
+                NmRenderPipelinePayload pso{};
+                NmRenderPipelineMrtExtPayload ex{};
+                NmRenderPipelineLinkageExtPayload link{};
+                NmDepthStencilPayload ds{};
+            } pd;
+        } dw{};
+        const uint64_t dva=0x100200000,sva=0x100300000;
+        dw.h.magic=NM_COMMAND_BATCH_MAGIC;
+        dw.h.abi_major=NM_COMMAND_BATCH_ABI_MAJOR;dw.h.abi_minor=NM_COMMAND_BATCH_ABI_MINOR;
+        dw.h.backend_kind=NM_BACKEND_XNU_ADRENO;dw.h.header_bytes=sizeof(dw.h);dw.h.total_bytes=sizeof(dw);
+        dw.h.address_space_generation=1;dw.h.command_count=5;dw.h.resource_count=5;
+        dw.h.resources_offset=offsetof(DsWire,rs);dw.h.resources_bytes=sizeof(dw.rs);
+        dw.h.commands_offset=offsetof(DsWire,c);dw.h.commands_bytes=5*sizeof(dw.c[0]);
+        dw.h.payload_offset=offsetof(DsWire,pd);dw.h.payload_bytes=sizeof(dw.pd);
+        dw.h.relocs_offset=dw.h.fences_offset=dw.h.total_bytes;
+        for(int i=0;i<4;++i)dw.rs[i]=w.rs[i];
+        dw.rs[0].gpu_addr.va=dva;dw.rs[0].gpu_addr.size_bytes=65536;
+        dw.rs[0].layout=NM_LAYOUT_TILED_6_3;dw.rs[0].pixel_format=NM_FMT_DEPTH32_FLOAT;
+        dw.rs[4]=dw.rs[0];dw.rs[4].token.id=5;dw.rs[4].gpu_addr.va=sva;dw.rs[4].gpu_addr.size_bytes=16384;
+        dw.rs[4].pixel_format=NM_FMT_STENCIL8;dw.rs[4].width=128;dw.rs[4].height=64;dw.rs[4].stride_bytes=128;
+        dw.pd.rp.color_count=0;dw.pd.rp.render_width=64;dw.pd.rp.render_height=64;dw.pd.rp.sample_count=1;
+        dw.pd.rp.render_mode=NM_RENDER_MODE_SYSMEM;dw.pd.rp.has_depth_stencil=1;
+        auto &dz=dw.pd.rp.depth_stencil;
+        dz.va=dva;dz.size_bytes=32768;dz.width=128;dz.height=64;dz.stride_bytes=512;
+        dz.pixel_format=NM_FMT_DEPTH32_FLOAT;dz.layout=NM_LAYOUT_TILED_6_3;
+        dz.load_action=NM_LOAD_ACTION_CLEAR;dz.store_action=NM_STORE_ACTION_STORE;dz.sample_count=1;
+        dz.clear_value[0]=0x3f800000u;
+        dw.pd.pso=p;dw.pd.pso.mrt0_format=NM_FMT_NONE;dw.pd.pso.ps_output_regid=Invalid;
+        dw.pd.ex.mrt_count=0;dw.pd.ex.fs_depth_regid=Invalid;dw.pd.ex.fs_smask_regid=Invalid;
+        dw.pd.link=w.pd.link;dw.pd.link.fs_stencilref_regid=Invalid;
+        dw.pd.ds.depth_test_enable=1;dw.pd.ds.depth_write_enable=1;dw.pd.ds.depth_compare_func=NM_COMPARE_LESS;
+        dw.c[0].opcode=NM_CMD_BEGIN_PASS;dw.c[0].payload_bytes=sizeof(dw.pd.rp);
+        dw.c[1].opcode=NM_CMD_BIND_RENDER_PIPELINE;
+        dw.c[1].payload_offset=uint32_t(offsetof(DsWire,pd.pso)-offsetof(DsWire,pd));
+        dw.c[1].payload_bytes=sizeof(dw.pd.pso)+sizeof(dw.pd.ex)+sizeof(dw.pd.link);
+        dw.c[2].opcode=NM_CMD_SET_DEPTH_STENCIL_STATE;
+        dw.c[2].payload_offset=uint32_t(offsetof(DsWire,pd.ds)-offsetof(DsWire,pd));
+        dw.c[2].payload_bytes=sizeof(dw.pd.ds);
+        dw.c[3].opcode=NM_CMD_DRAW_PRIMITIVES;dw.c[3].inline_args[0]=NM_PRIM_TRIANGLE_LIST;
+        dw.c[3].inline_args[1]=3ull<<32;dw.c[3].inline_args[2]=1;
+        dw.c[4].opcode=NM_CMD_END_PASS;
+        auto drun=[&](){const auto *ptr=reinterpret_cast<const uint8_t*>(&dw);
+            auto st=nm_command_batch_validate_opts(ptr,sizeof(dw),1,0);
+            if(st!=NM_EMIT_OK)return st;
+            return nm::pm4::emit_gen6(ptr,dw.h,l,out);};
+        assert(drun()==NM_EMIT_OK);
+        {
+            unsigned evColor=0,evDepth=0;
+            for(size_t j=0;j+1<out.words.size();++j)
+                if(out.words[j]==pm4_pkt7_hdr(CP_EVENT_WRITE,4)){
+                    if(out.words[j+1]==0x1du)++evColor;
+                    if(out.words[j+1]==0x1cu)++evDepth;
+                }
+            // 1 A2D clear flush (0x1d) + 1 depth flush (0x1c), no RT color flush at END_PASS.
+            assert(evColor==1 && evDepth==1);
+        }
+        // D16 0-color depth-only.
+        dz.pixel_format=NM_FMT_DEPTH16_UNORM;dz.stride_bytes=256;dz.size_bytes=16384;
+        assert(drun()==NM_EMIT_OK);
+        // S8 0-color stencil-only.
+        dz.pixel_format=NM_FMT_STENCIL8;dz.va=sva;dz.stride_bytes=128;dz.array_pitch_bytes=8192;dz.size_bytes=8192;
+        dz.flags=NM_ATT_FLAG_HAS_STENCIL_ACTIONS|(NM_LOAD_ACTION_CLEAR<<NM_ATT_FLAG_STENCIL_LOAD_SHIFT)|
+                 (NM_STORE_ACTION_STORE<<NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+        dw.pd.ds.stencil_enable=1;dw.pd.ds.stencil_front_word=(1u<<16)|NM_COMPARE_ALWAYS;
+        assert(drun()==NM_EMIT_OK);
+        // Combined D32F_S8 (valid 40960B).
+        dz.va=dva;dz.pixel_format=NM_FMT_DEPTH32_FLOAT_STENCIL8;dz.stride_bytes=512;dz.array_pitch_bytes=0;
+        dz.size_bytes=40960;
+        assert(drun()==NM_EMIT_OK);
+        bool sawDbase=false,sawSbase=false,sawUnbind=false;
+        for(size_t j=0;j+2<out.words.size();++j){
+            if(out.words[j]==pm4_pkt4_hdr(REG_A6XX_RB_DEPTH_BUFFER_BASE,2)&&out.words[j+1]==lo(dva))sawDbase=true;
+            if(out.words[j]==pm4_pkt4_hdr(REG_A6XX_RB_STENCIL_BUFFER_BASE,2)&&out.words[j+1]==lo(dva+32768))sawSbase=true;
+            if(out.words[j]==pm4_pkt4_hdr(REG_A6XX_RB_STENCIL_BUFFER_BASE,2)&&out.words[j+1]==0)sawUnbind=true;
+        }
+        assert(sawDbase&&sawSbase&&sawUnbind);
+        // D32F_S8 too small (32768B) must reject.
+        dz.size_bytes=32768;assert(drun()!=NM_EMIT_OK&&out.words.empty());
+        // Separate stencil (D32F + trailing S8 desc).
+        dz.pixel_format=NM_FMT_DEPTH32_FLOAT;dz.flags=NM_ATT_FLAG_HAS_SEPARATE_STENCIL;dz.size_bytes=32768;
+        dw.pd.sep={};dw.pd.sep.va=sva;dw.pd.sep.size_bytes=8192;dw.pd.sep.width=128;dw.pd.sep.height=64;
+        dw.pd.sep.stride_bytes=128;dw.pd.sep.array_pitch_bytes=8192;dw.pd.sep.pixel_format=NM_FMT_STENCIL8;
+        dw.pd.sep.layout=NM_LAYOUT_TILED_6_3;dw.pd.sep.sample_count=1;
+        dw.pd.sep.flags=NM_ATT_FLAG_HAS_STENCIL_ACTIONS|(NM_LOAD_ACTION_CLEAR<<NM_ATT_FLAG_STENCIL_LOAD_SHIFT)|
+                        (NM_STORE_ACTION_STORE<<NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+        dw.c[0].payload_bytes=sizeof(dw.pd.rp)+sizeof(dw.pd.sep);
+        assert(drun()==NM_EMIT_OK);
+        bool sawSepS=false;
+        for(size_t j=0;j+2<out.words.size();++j)
+            if(out.words[j]==pm4_pkt4_hdr(REG_A6XX_RB_STENCIL_BUFFER_BASE,2)&&out.words[j+1]==lo(sva))sawSepS=true;
+        assert(sawSepS);
+        // Overlapping sep stencil rejects.
+        dw.pd.sep.va=dva;assert(drun()!=NM_EMIT_OK&&out.words.empty());
+        // 0-color without DS rejects.
+        dw.pd.rp.has_depth_stencil=0;dw.c[0].payload_bytes=sizeof(dw.pd.rp);
+        assert(drun()!=NM_EMIT_OK&&out.words.empty());
+        puts("Gen6 DS: 0-color D32F/D16/S8, D32F_S8, sep-S8, 3 rejects PASS");
+        w=saved;
+    }
+    {
+        // 2. Dual-src blend, blend color, cull/depth-bias/clip-clamp/wireframe/clip-distance,
+        //    point/line prims, bindless sets 2..3, FS_WRITES_DEPTH, extra color formats + int blend reject.
+        const auto saved=w;
+        struct R3Wire {
+            NmCommandBatchHeader h{};
+            NmResourceDescriptor rs[4]{};
+            NmCommandRecord c[12]{};
+            struct {
+                NmRenderPassBeginPayload rp{};
+                NmRenderPipelinePayload pso{};
+                NmRenderPipelineMrtExtPayload ex{};
+                NmRenderPipelineLinkageExtPayload link{};
+                NmRenderPipelineExt2Payload x{};
+            } pd;
+        } r3{};
+        r3.h.magic=NM_COMMAND_BATCH_MAGIC;
+        r3.h.abi_major=NM_COMMAND_BATCH_ABI_MAJOR;r3.h.abi_minor=NM_COMMAND_BATCH_ABI_MINOR;
+        r3.h.backend_kind=NM_BACKEND_XNU_ADRENO;r3.h.header_bytes=sizeof(r3.h);r3.h.total_bytes=sizeof(r3);
+        r3.h.address_space_generation=1;r3.h.command_count=11;r3.h.resource_count=4;
+        r3.h.resources_offset=offsetof(R3Wire,rs);r3.h.resources_bytes=sizeof(r3.rs);
+        r3.h.commands_offset=offsetof(R3Wire,c);r3.h.commands_bytes=11*sizeof(r3.c[0]);
+        r3.h.payload_offset=offsetof(R3Wire,pd);r3.h.payload_bytes=sizeof(r3.pd);
+        r3.h.relocs_offset=r3.h.fences_offset=r3.h.total_bytes;
+        for(int i=0;i<4;++i)r3.rs[i]=w.rs[i];
+        r3.pd.rp=rp;r3.pd.rp.has_depth_stencil=0;r3.pd.rp.color_count=1;
+        r3.pd.pso=p;r3.pd.pso.cull_mode=NM_CULL_BACK;r3.pd.pso.fill_mode=1;
+        r3.pd.ex.mrt_count=1;r3.pd.ex.fs_depth_regid=8;r3.pd.ex.fs_smask_regid=Invalid;
+        r3.pd.ex.mrts[0]={NM_FMT_BGRA8_UNORM,15,1,NM_BLEND_ONE,NM_BLEND_ONE_MINUS_SRC1_COLOR,NM_BLEND_OP_ADD,
+                          NM_BLEND_BLEND_COLOR,NM_BLEND_ONE_MINUS_BLEND_ALPHA,NM_BLEND_OP_ADD,0,0,0};
+        r3.pd.ex.mrts[1].ps_output_regid=4;r3.pd.ex.mrts[1].ps_output_half=1;
+        r3.pd.link=w.pd.link;r3.pd.link.flags|=NM_LINK_FLAG_DUAL_SRC_BLEND;
+        r3.pd.x.clip_mask=0x3;r3.pd.x.clip_dist_03_loc=4;r3.pd.x.clip_dist_47_loc=255;
+        r3.pd.x.ext2_flags=NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1;
+        r3.c[0].opcode=NM_CMD_BEGIN_PASS;r3.c[0].payload_bytes=sizeof(r3.pd.rp);
+        r3.c[1].opcode=NM_CMD_BIND_RENDER_PIPELINE;
+        r3.c[1].payload_offset=sizeof(r3.pd.rp);r3.c[1].payload_bytes=sizeof(r3.pd)-sizeof(r3.pd.rp);
+        r3.c[2].opcode=NM_CMD_SET_GRAPHICS_BINDLESS;r3.c[2].inline_args[0]=2;r3.c[2].inline_args[1]=desc;r3.c[2].inline_args[2]=64;
+        r3.c[3].opcode=NM_CMD_SET_GRAPHICS_BINDLESS;r3.c[3].inline_args[0]=3;r3.c[3].inline_args[1]=desc;r3.c[3].inline_args[2]=64;
+        r3.c[4].opcode=NM_CMD_SET_BLEND_COLOR;
+        r3.c[4].inline_args[0]=uint64_t(0x3f000000u)|(uint64_t(0x3e800000u)<<32);
+        r3.c[4].inline_args[1]=uint64_t(0x3f400000u)|(uint64_t(0x3f800000u)<<32);
+        r3.c[5].opcode=NM_CMD_SET_DEPTH_BIAS;
+        r3.c[5].inline_args[0]=uint64_t(0x3f800000u)|(uint64_t(0x40000000u)<<32);
+        r3.c[5].inline_args[1]=uint64_t(0x3f000000u)|(1ull<<32);
+        r3.c[5].inline_args[2]=NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN|NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE|
+                               (NM_CULL_FRONT<<NM_DEPTH_BIAS_CULL_SHIFT)|NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE|
+                               NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1;
+        r3.c[6].opcode=NM_CMD_WAIT_FENCE; // in-pass MTLFence
+        r3.c[7].opcode=NM_CMD_DRAW_PRIMITIVES;r3.c[7].inline_args[0]=NM_PRIM_POINT_LIST;r3.c[7].inline_args[1]=1ull<<32;r3.c[7].inline_args[2]=1;
+        r3.c[8].opcode=NM_CMD_DRAW_PRIMITIVES;r3.c[8].inline_args[0]=NM_PRIM_LINE_LIST;r3.c[8].inline_args[1]=2ull<<32;r3.c[8].inline_args[2]=1;
+        r3.c[9].opcode=NM_CMD_DRAW_PRIMITIVES;r3.c[9].inline_args[0]=NM_PRIM_LINE_STRIP;r3.c[9].inline_args[1]=2ull<<32;r3.c[9].inline_args[2]=1;
+        r3.c[10].opcode=NM_CMD_END_PASS;
+        auto r3run=[&](){const auto *ptr=reinterpret_cast<const uint8_t*>(&r3);
+            auto st=nm_command_batch_validate_opts(ptr,sizeof(r3),1,0);
+            if(st!=NM_EMIT_OK)return st;
+            return nm::pm4::emit_gen6(ptr,r3.h,l,out);};
+        assert(r3run()==NM_EMIT_OK);
+        bool sawDualSp=false,sawDualRb=false,sawDualOut=false,sawDualMask=false,sawBlendCol=false;
+        bool sawCullFront=false,sawPolyOff=false,sawClipMask=false,sawClipNeg=false,sawWire=false;
+        bool sawBl2=false,sawBl3=false,sawDepthZ=false,sawPt=false,sawLine=false,sawLineStrip=false;
+        for(size_t j=0;j<out.words.size();){
+            const auto op=out.words[j++];const unsigned n=(op>>28)==7?op&0x3fffu:op&127u;
+            const auto *v=out.words.data()+j;
+            if(op==pm4_pkt4_hdr(REG_A6XX_SP_BLEND_CNTL,1)&&(v[0]&A6XX_SP_BLEND_CNTL_DUAL_COLOR_IN_ENABLE))sawDualSp=true;
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_BLEND_CNTL,1)&&(v[0]&A6XX_RB_BLEND_CNTL_DUAL_COLOR_IN_ENABLE))sawDualRb=true;
+            if(op==pm4_pkt4_hdr(REG_A6XX_SP_PS_OUTPUT_CNTL,1)&&(v[0]&A6XX_SP_PS_OUTPUT_CNTL_DUAL_COLOR_IN_ENABLE)&&((v[0]>>8)&255u)==8u)sawDualOut=true;
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_PS_OUTPUT_CNTL,1)&&(v[0]&A6XX_RB_PS_OUTPUT_CNTL_DUAL_COLOR_IN_ENABLE)&&(v[0]&A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z))sawDepthZ=true;
+            if(op==pm4_pkt4_hdr(REG_A6XX_SP_PS_OUTPUT_MASK,1)&&v[0]==0xffu)sawDualMask=true;
+            if(op==pm4_pkt4_hdr(REG_A6XX_RB_BLEND_CONSTANT_RED_FP32,4)&&v[0]==0x3f000000u&&v[3]==0x3f800000u)sawBlendCol=true;
+            if(op==pm4_pkt4_hdr(GRAS_SU_CNTL(A6XX).reg,1)){if(v[0]&A6XX_GRAS_SU_CNTL_CULL_FRONT)sawCullFront=true;if(v[0]&A6XX_GRAS_SU_CNTL_POLY_OFFSET)sawPolyOff=true;}
+            if(op==pm4_pkt4_hdr(VPC_VS_CLIP_CULL_CNTL(A6XX).reg,1)&&(v[0]&0xffu)==3u&&((v[0]>>8)&0xffu)==4u)sawClipMask=true;
+            if(op==pm4_pkt4_hdr(GRAS_CL_CNTL(A6XX).reg,1)&&(v[0]&A6XX_GRAS_CL_CNTL_ZNEAR_CLIP_DISABLE)&&!(v[0]&A6XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z))sawClipNeg=true;
+            if(op==pm4_pkt4_hdr(VPC_RAST_CNTL(A6XX).reg,1)&&v[0]==POLYMODE6_LINES)sawWire=true;
+            if(op==pm4_pkt4_hdr(REG_A6XX_SP_GFX_BINDLESS_BASE(2),2)&&v[0]==(lo(desc)|BINDLESS_DESCRIPTOR_64B))sawBl2=true;
+            if(op==pm4_pkt4_hdr(REG_A6XX_HLSQ_BINDLESS_BASE(3),2)&&v[0]==(lo(desc)|BINDLESS_DESCRIPTOR_64B))sawBl3=true;
+            if(op==pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3)){
+                if((v[0]&0x1fu)==DI_PT_POINTLIST)sawPt=true;
+                if((v[0]&0x1fu)==DI_PT_LINELIST)sawLine=true;
+                if((v[0]&0x1fu)==DI_PT_LINESTRIP)sawLineStrip=true;
+            }
+            j+=n;
+        }
+        assert(sawDualSp&&sawDualRb&&sawDualOut&&sawDepthZ&&sawDualMask&&sawBlendCol&&
+               sawCullFront&&sawPolyOff&&sawClipMask&&sawClipNeg&&sawWire&&
+               sawBl2&&sawBl3&&sawPt&&sawLine&&sawLineStrip);
+        // Negative rejects: dual-src without flag, bad cull=3, bad clip_mask, line count<2.
+        r3.pd.link.flags=0;assert(r3run()!=NM_EMIT_OK&&out.words.empty());r3.pd.link.flags=NM_LINK_FLAG_DUAL_SRC_BLEND;
+        r3.c[5].inline_args[2]|=(3u<<NM_DEPTH_BIAS_CULL_SHIFT);assert(r3run()!=NM_EMIT_OK&&out.words.empty());
+        r3.c[5].inline_args[2]&=~(3u<<NM_DEPTH_BIAS_CULL_SHIFT);
+        r3.pd.x.clip_mask=0x100u;assert(r3run()!=NM_EMIT_OK&&out.words.empty());r3.pd.x.clip_mask=3u;
+        r3.c[8].inline_args[1]=1ull<<32;assert(r3run()!=NM_EMIT_OK&&out.words.empty());r3.c[8].inline_args[1]=2ull<<32;
+        // Expanded color formats clear + reject blend on integer format.
+        r3.pd.link.flags=0;
+        r3.pd.ex.mrts[0].blend_enable=0;r3.pd.ex.mrts[0].src_rgb_factor=NM_BLEND_ONE;r3.pd.ex.mrts[0].dst_rgb_factor=NM_BLEND_ZERO;
+        r3.pd.ex.mrts[0].src_alpha_factor=NM_BLEND_ONE;r3.pd.ex.mrts[0].dst_alpha_factor=NM_BLEND_ZERO;
+        for(unsigned fmt:{NM_FMT_A8_UNORM,NM_FMT_RG8_UNORM,NM_FMT_R16_UNORM,NM_FMT_RG11B10_FLOAT,NM_FMT_RGBA32_FLOAT,NM_FMT_R32_UINT}){
+            r3.pd.rp.colors[0].pixel_format=r3.pd.pso.mrt0_format=r3.pd.ex.mrts[0].pixel_format=fmt;
+            r3.pd.rp.colors[0].stride_bytes=(fmt==NM_FMT_RGBA32_FLOAT)?4096u:1024u;
+            r3.pd.rp.colors[0].size_bytes=r3.rs[0].gpu_addr.size_bytes=uint64_t(r3.pd.rp.colors[0].stride_bytes)*Height;
+            r3.pd.rp.colors[0].load_action=NM_LOAD_ACTION_CLEAR;
+            assert(r3run()==NM_EMIT_OK);
+        }
+        r3.pd.ex.mrts[0].blend_enable=1;assert(r3run()!=NM_EMIT_OK&&out.words.empty());
+        puts("Gen6 R3: dual-src, blend color, cull/bias/clip/wire/pts/lines, sets 2..3, FS_Z, 6 fmts, 5 rejects PASS");
+        w=saved;
+    }
+    {
+        // 3. BLIT_FILL_BUFFER (4B aligned & unaligned), BLIT_CLEAR_TEXTURE, MTLEvent SIGNAL/WAIT + event-only batch.
+        struct BlitSyncWire {
+            NmCommandBatchHeader h{};
+            NmResourceDescriptor rs[2]{};
+            NmCommandRecord c[4]{};
+        } bw{};
+        const uint64_t bufVa=0x100040000,texVa=0x100080000;
+        bw.h.magic=NM_COMMAND_BATCH_MAGIC;
+        bw.h.abi_major=NM_COMMAND_BATCH_ABI_MAJOR;bw.h.abi_minor=NM_COMMAND_BATCH_ABI_MINOR;
+        bw.h.backend_kind=NM_BACKEND_XNU_ADRENO;bw.h.header_bytes=sizeof(bw.h);bw.h.total_bytes=sizeof(bw);
+        bw.h.address_space_generation=1;bw.h.command_count=4;bw.h.resource_count=2;
+        bw.h.resources_offset=offsetof(BlitSyncWire,rs);bw.h.resources_bytes=sizeof(bw.rs);
+        bw.h.commands_offset=offsetof(BlitSyncWire,c);bw.h.commands_bytes=sizeof(bw.c);
+        bw.h.payload_offset=bw.h.relocs_offset=bw.h.fences_offset=bw.h.total_bytes;
+        bw.rs[0]=w.rs[0];bw.rs[0].token.id=1;bw.rs[0].gpu_addr.va=bufVa;bw.rs[0].gpu_addr.size_bytes=65536;bw.rs[0].visibility.gpu_access_mask=3;
+        bw.rs[1]=w.rs[0];bw.rs[1].token.id=2;bw.rs[1].gpu_addr.va=texVa;bw.rs[1].gpu_addr.size_bytes=65536;bw.rs[1].visibility.gpu_access_mask=3;
+        bw.c[0].opcode=NM_CMD_BLIT_FILL_BUFFER;bw.c[0].inline_args[0]=bufVa;bw.c[0].inline_args[1]=4096;bw.c[0].inline_args[2]=0x12345678u;
+        bw.c[1].opcode=NM_CMD_BLIT_CLEAR_TEXTURE;bw.c[1].inline_args[0]=texVa;bw.c[1].inline_args[1]=64ull|(32ull<<32);
+        bw.c[1].inline_args[2]=256ull|(uint64_t(NM_FMT_BGRA8_UNORM)<<32)|(uint64_t(NM_LAYOUT_LINEAR)<<48);
+        bw.c[1].inline_args[3]=uint64_t(0x3f800000u);bw.c[1].inline_args[4]=uint64_t(0x3f800000u)<<32;
+        bw.c[2].opcode=NM_CMD_SIGNAL_FENCE;bw.c[2].inline_args[0]=bufVa;bw.c[2].inline_args[1]=7;
+        bw.c[3].opcode=NM_CMD_WAIT_FENCE;bw.c[3].inline_args[0]=bufVa;bw.c[3].inline_args[1]=7;bw.c[3].inline_args[2]=1;
+        auto brun=[&](){const auto *ptr=reinterpret_cast<const uint8_t*>(&bw);
+            auto st=nm_command_batch_validate_opts(ptr,sizeof(bw),1,0);
+            if(st!=NM_EMIT_OK)return st;
+            return nm::pm4::emit_gen6(ptr,bw.h,l,out);};
+        assert(brun()==NM_EMIT_OK);
+        assert(std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_BLIT,1))==2);
+        assert(std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_MEM_WRITE,4))==1);
+        assert(std::count(out.words.begin(),out.words.end(),pm4_pkt7_hdr(CP_WAIT_REG_MEM,6))==1);
+        // Unaligned byte fill.
+        bw.c[0].inline_args[0]=bufVa+1;bw.c[0].inline_args[1]=5000;bw.c[0].inline_args[2]=0xab;
+        assert(brun()==NM_EMIT_OK);
+        // Rejects: gpu_poll > UINT32_MAX, unaligned event VA.
+        bw.c[3].inline_args[1]=1ull<<32;assert(brun()!=NM_EMIT_OK&&out.words.empty());
+        bw.c[3].inline_args[1]=7;bw.c[3].inline_args[0]=bufVa+4;assert(brun()!=NM_EMIT_OK&&out.words.empty());
+        // Event-only batch.
+        bw.c[0]=bw.c[2];bw.h.command_count=1;bw.h.commands_bytes=sizeof(bw.c[0]);
+        assert(brun()==NM_EMIT_OK&&(out.segments[0].flags&NM_IB_SEG_HAS_POST_BARRIER));
+        puts("Gen6 blits+sync: FILL_BUFFER(aligned+unaligned), CLEAR_TEXTURE, SIGNAL/WAIT_FENCE, 2 rejects PASS");
     }
     puts("Gen6: two passes, 4 draws, 5 blend operations, clear, texture tables, feedback, partial D32, indexed, VFD, 24 rejection cases PASS");
 }

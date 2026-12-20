@@ -50,12 +50,23 @@ struct Pipeline {
     uint32_t coord_mask=0,xy=Invalid,zw=Invalid;
     bool wide=true,pixlod=false,quad=false;
     uint64_t fragment_table=0;
+    uint64_t tables[4]{};
     uint32_t instance_id=Invalid;
     uint32_t dpOffset=0,dpWords=0;
     uint32_t mrt_count=1;
     Mrt mrts[4]{};
     uint8_t fetch_mask=0;
     uint32_t face_regid=Invalid;
+    bool fs_dual_src=false,blend_dual_src=false;
+    uint32_t src1_regid=Invalid;
+    bool src1_half=false;
+    uint32_t depth_regid=Invalid;
+    uint32_t cull_mode=NM_CULL_NONE;
+    bool poly_offset=false;
+    float depth_bias=0.f,slope_scale=0.f,depth_bias_clamp=0.f;
+    bool depth_clip_clamp=false,neg1_to_1=false,vp_xform_disable=false,wireframe=false;
+    uint32_t clip_mask=0,clip0_loc=255,clip1_loc=255;
+    uint32_t blend_color[4]{0,0,0,0};
     bool frontCW=false,lateZ=false,eoq=false;
     NmFsPrefetchPayload prefetch{};
     spx680::Scratch vsScratch{}, psScratch{};
@@ -143,13 +154,16 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     s.reg(SP_VS_CONST_CONFIG(A6XX,.constlen=p.vs_const,.enabled=true));
     s.reg(SP_HS_CONST_CONFIG(A6XX));s.reg(SP_DS_CONST_CONFIG(A6XX));s.reg(SP_GS_CONST_CONFIG(A6XX));
     s.reg(SP_PS_CONST_CONFIG(A6XX,.constlen=p.ps_const,.enabled=true));
-    s.reg(A6XX_SP_VS_CONFIG(.bindless_tex=true,.bindless_ubo=descriptors!=0,.enabled=true));
+    const uint64_t vsTbl=p.tables[0]?p.tables[0]:descriptors;
+    const uint64_t fsTbl1=p.tables[1]?p.tables[1]:p.fragment_table;
+    const bool hasFsTbl=(fsTbl1!=0||p.tables[2]!=0||p.tables[3]!=0);
+    s.reg(A6XX_SP_VS_CONFIG(.bindless_tex=vsTbl!=0,.bindless_samp=vsTbl!=0,.bindless_ubo=vsTbl!=0,.enabled=true));
     s.reg(A6XX_SP_HS_CONFIG());s.reg(A6XX_SP_DS_CONFIG());s.reg(A6XX_SP_GS_CONFIG());
     uint32_t ps_ntex=0;
     for(unsigned i=0;i<4;++i)if(p.fetch_mask&(1u<<i))ps_ntex=i+1u;
-    s.reg(A6XX_SP_PS_CONFIG(.bindless_tex=p.fragment_table!=0,
-                               .bindless_samp=p.fragment_table!=0,
-                               .bindless_ubo=p.fragment_table!=0,.enabled=true,.ntex=ps_ntex));
+    s.reg(A6XX_SP_PS_CONFIG(.bindless_tex=hasFsTbl,
+                               .bindless_samp=hasFsTbl,
+                               .bindless_ubo=hasFsTbl,.enabled=true,.ntex=ps_ntex));
     s.reg(SP_GFX_USIZE(A6XX));
     s.reg(A6XX_SP_VS_CNTL_0(.fullregfootprint=p.vs_full,.branchstack=p.vs_branch,.mergedregs=true));
     s.reg(A6XX_SP_VS_INSTR_SIZE(p.vs_blocks));
@@ -203,14 +217,14 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     for(unsigned i=0;i<(l.vs_out_count+3)/4;i++)s.reg(A6XX_SP_VS_VPC_DEST_REG(i,.dword=l.vs_vpc_dst[i]));
     // PSIZE occupies an extra VPC component even for triangle draws.
     // Both the primitive controller and the VPC must see that export.
-    s.reg(PC_VS_CNTL(A6XX,.stride_in_vpc=l.stride_in_vpc,.psize=l.psize_loc!=255u));
+    s.reg(PC_VS_CNTL(A6XX,.stride_in_vpc=l.stride_in_vpc,.psize=l.psize_loc!=255u,.clip_mask=p.clip_mask));
     s.reg(PC_PS_CNTL(A6XX));
     s.reg(VPC_VS_CNTL(A6XX,.stride_in_vpc=l.stride_in_vpc,.positionloc=l.pos_loc,.psizeloc=l.psize_loc));
-    s.reg(VPC_VS_CLIP_CULL_CNTL(A6XX,.clip_dist_03_loc=255,.clip_dist_47_loc=255));
-    s.reg(VPC_VS_CLIP_CULL_CNTL_V2(A6XX,.clip_dist_03_loc=255,.clip_dist_47_loc=255));
+    s.reg(VPC_VS_CLIP_CULL_CNTL(A6XX,.clip_mask=p.clip_mask,.clip_dist_03_loc=p.clip0_loc,.clip_dist_47_loc=p.clip1_loc));
+    s.reg(VPC_VS_CLIP_CULL_CNTL_V2(A6XX,.clip_mask=p.clip_mask,.clip_dist_03_loc=p.clip0_loc,.clip_dist_47_loc=p.clip1_loc));
     s.reg(VPC_VS_SIV_CNTL(A6XX,.layerloc=255,.viewloc=255,.shadingrateloc=255));
     s.reg(VPC_VS_SIV_CNTL_V2(A6XX,.layerloc=255,.viewloc=255,.shadingrateloc=255));
-    s.reg(GRAS_CL_VS_CLIP_CULL_DISTANCE(A6XX));s.reg(GRAS_SU_VS_SIV_CNTL(A6XX));
+    s.reg(GRAS_CL_VS_CLIP_CULL_DISTANCE(A6XX,.clip_mask=p.clip_mask,.cull_mask=0u));s.reg(GRAS_SU_VS_SIV_CNTL(A6XX));
     s.reg(VPC_PS_CNTL(A6XX,.numnonposvar=l.num_nonpos_var,.primidloc=l.primid_loc,
                       .varying=vary,.viewidloc=l.viewid_loc));
     for(int i=0;i<4;i++)s.reg(VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A6XX,i,~l.varmask[i]));
@@ -236,25 +250,28 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
         .coord_mask=p.coord_mask,.interp_en=vary));
     s.reg(A6XX_RB_PS_INPUT_CNTL(.faceness=faceness,.centerrhw=p.ij[3]!=Invalid));s.reg(A6XX_RB_PS_SAMPLEFREQ_CNTL());
     s.reg(GRAS_LRZ_PS_INPUT_CNTL(A6XX));s.reg(A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL());
-    s.reg(A6XX_SP_PS_OUTPUT_CNTL(.depth_regid=Invalid,.sampmask_regid=Invalid,.stencilref_regid=Invalid));
+    s.reg(A6XX_SP_PS_OUTPUT_CNTL(.dual_color_in_enable=p.fs_dual_src,.depth_regid=p.depth_regid,.sampmask_regid=Invalid,.stencilref_regid=Invalid));
     uint32_t out_mask=0;
     for(unsigned i=0;i<8;i++){
         if(i<p.mrt_count && i<4 && p.mrts[i].regid!=Invalid){
             s.reg(A6XX_SP_PS_OUTPUT_REG(i,.regid=p.mrts[i].regid,.half_precision=p.mrts[i].half));
             out_mask|=(0xfu<<(4u*i));
+        }else if(i==1 && p.fs_dual_src && p.src1_regid!=Invalid){
+            s.reg(A6XX_SP_PS_OUTPUT_REG(i,.regid=p.src1_regid,.half_precision=p.src1_half));
+            out_mask|=(0xfu<<4u);
         }else{
             s.reg(A6XX_SP_PS_OUTPUT_REG(i,.regid=Invalid));
         }
     }
-    s.reg(A6XX_RB_PS_OUTPUT_CNTL());
+    s.reg(A6XX_RB_PS_OUTPUT_CNTL(.dual_color_in_enable=p.fs_dual_src,.frag_writes_z=(p.depth_regid!=Invalid)));
     s.reg(A6XX_RB_PS_MRT_CNTL(.mrt=p.mrt_count));
     s.reg(A6XX_SP_PS_MRT_CNTL(.mrt=p.mrt_count));
     // This mask describes the shader export, not the framebuffer write
     // mask. In particular an RGB-only target may still blend by src alpha.
     s.reg(A6XX_SP_PS_OUTPUT_MASK(.dword=out_mask));s.reg(A6XX_RB_PS_OUTPUT_MASK(.dword=out_mask));
     unsigned dirty=0;
-    for(unsigned set=0;set<2;set++){
-        uint64_t table=set?p.fragment_table:descriptors;
+    for(unsigned set=0;set<4;set++){
+        uint64_t table=(set==0)?vsTbl:(set==1?fsTbl1:p.tables[set]);
         if(!table)continue;
         table|=BINDLESS_DESCRIPTOR_64B;
         s.address(REG_A6XX_SP_GFX_BINDLESS_BASE(set),table);
@@ -276,19 +293,63 @@ struct RenderFormat {
     unsigned bytes;
     bool srgb;
     unsigned channels=15;
+    bool integer=false;
+    bool is_signed=false;
+    a6xx_2d_ifmt ifmt=R2D_UNORM8;
 };
 constexpr RenderFormat render_format(uint32_t f) {
     switch(f){
-    case NM_FMT_R8_UNORM:return {FMT6_8_UNORM,WZYX,1,false,1};
-    case NM_FMT_R16_FLOAT:return {FMT6_16_FLOAT,WZYX,2,false,1};
-    case NM_FMT_RG16_FLOAT:return {FMT6_16_16_FLOAT,WZYX,4,false,3};
-    case NM_FMT_RGBA8_UNORM:return {FMT6_8_8_8_8_UNORM,WZYX,4,false};
-    case NM_FMT_BGRA8_UNORM:return {FMT6_8_8_8_8_UNORM,WXYZ,4,false};
-    case NM_FMT_RGBA8_UNORM_SRGB:return {FMT6_8_8_8_8_UNORM,WZYX,4,true};
-    case NM_FMT_BGRA8_UNORM_SRGB:return {FMT6_8_8_8_8_UNORM,WXYZ,4,true};
-    case NM_FMT_RGBA16_FLOAT:return {FMT6_16_16_16_16_FLOAT,WZYX,8,false};
-    case NM_FMT_RGB10A2_UNORM:return {FMT6_10_10_10_2_UNORM_DEST,WZYX,4,false};
-    case NM_FMT_BGR10A2_UNORM:return {FMT6_10_10_10_2_UNORM_DEST,WXYZ,4,false};
+    // 1 Bpp
+    case NM_FMT_A8_UNORM:return {FMT6_A8_UNORM,WZYX,1,false,15,false,false,R2D_UNORM8};
+    case NM_FMT_R8_UNORM:return {FMT6_8_UNORM,WZYX,1,false,1,false,false,R2D_UNORM8};
+    case NM_FMT_R8_UNORM_SRGB:return {FMT6_8_UNORM,WZYX,1,true,1,false,false,R2D_UNORM8_SRGB};
+    case NM_FMT_R8_SNORM:return {FMT6_8_SNORM,WZYX,1,false,1,false,true,R2D_UNORM8};
+    case NM_FMT_R8_UINT:return {FMT6_8_UINT,WZYX,1,false,1,true,false,R2D_INT8};
+    case NM_FMT_R8_SINT:return {FMT6_8_SINT,WZYX,1,false,1,true,true,R2D_INT8};
+    // 2 Bpp
+    case NM_FMT_RG8_UNORM:return {FMT6_8_8_UNORM,WZYX,2,false,3,false,false,R2D_UNORM8};
+    case NM_FMT_RG8_UNORM_SRGB:return {FMT6_8_8_UNORM,WZYX,2,true,3,false,false,R2D_UNORM8_SRGB};
+    case NM_FMT_RG8_SNORM:return {FMT6_8_8_SNORM,WZYX,2,false,3,false,true,R2D_UNORM8};
+    case NM_FMT_RG8_UINT:return {FMT6_8_8_UINT,WZYX,2,false,3,true,false,R2D_INT8};
+    case NM_FMT_RG8_SINT:return {FMT6_8_8_SINT,WZYX,2,false,3,true,true,R2D_INT8};
+    case NM_FMT_R16_UNORM:return {FMT6_16_UNORM,WZYX,2,false,1,false,false,R2D_FLOAT32};
+    case NM_FMT_R16_SNORM:return {FMT6_16_SNORM,WZYX,2,false,1,false,true,R2D_FLOAT32};
+    case NM_FMT_R16_FLOAT:return {FMT6_16_FLOAT,WZYX,2,false,1,false,false,R2D_FLOAT16};
+    case NM_FMT_R16_UINT:return {FMT6_16_UINT,WZYX,2,false,1,true,false,R2D_INT16};
+    case NM_FMT_R16_SINT:return {FMT6_16_SINT,WZYX,2,false,1,true,true,R2D_INT16};
+    // 4 Bpp
+    case NM_FMT_RGBA8_UNORM:return {FMT6_8_8_8_8_UNORM,WZYX,4,false,15,false,false,R2D_UNORM8};
+    case NM_FMT_BGRA8_UNORM:return {FMT6_8_8_8_8_UNORM,WXYZ,4,false,15,false,false,R2D_UNORM8};
+    case NM_FMT_RGBA8_UNORM_SRGB:return {FMT6_8_8_8_8_UNORM,WZYX,4,true,15,false,false,R2D_UNORM8_SRGB};
+    case NM_FMT_BGRA8_UNORM_SRGB:return {FMT6_8_8_8_8_UNORM,WXYZ,4,true,15,false,false,R2D_UNORM8_SRGB};
+    case NM_FMT_RGBA8_SNORM:return {FMT6_8_8_8_8_SNORM,WZYX,4,false,15,false,true,R2D_UNORM8};
+    case NM_FMT_RGBA8_UINT:return {FMT6_8_8_8_8_UINT,WZYX,4,false,15,true,false,R2D_INT8};
+    case NM_FMT_RGBA8_SINT:return {FMT6_8_8_8_8_SINT,WZYX,4,false,15,true,true,R2D_INT8};
+    case NM_FMT_RGB10A2_UNORM:return {FMT6_10_10_10_2_UNORM_DEST,WZYX,4,false,15,false,false,R2D_FLOAT16};
+    case NM_FMT_BGR10A2_UNORM:return {FMT6_10_10_10_2_UNORM_DEST,WXYZ,4,false,15,false,false,R2D_FLOAT16};
+    case NM_FMT_RGB10A2_UINT:return {FMT6_10_10_10_2_UINT,WZYX,4,false,15,true,false,R2D_INT16};
+    case NM_FMT_RG11B10_FLOAT:return {FMT6_11_11_10_FLOAT,WZYX,4,false,7,false,false,R2D_FLOAT16};
+    case NM_FMT_RG16_UNORM:return {FMT6_16_16_UNORM,WZYX,4,false,3,false,false,R2D_FLOAT32};
+    case NM_FMT_RG16_SNORM:return {FMT6_16_16_SNORM,WZYX,4,false,3,false,true,R2D_FLOAT32};
+    case NM_FMT_RG16_FLOAT:return {FMT6_16_16_FLOAT,WZYX,4,false,3,false,false,R2D_FLOAT16};
+    case NM_FMT_RG16_UINT:return {FMT6_16_16_UINT,WZYX,4,false,3,true,false,R2D_INT16};
+    case NM_FMT_RG16_SINT:return {FMT6_16_16_SINT,WZYX,4,false,3,true,true,R2D_INT16};
+    case NM_FMT_R32_FLOAT:return {FMT6_32_FLOAT,WZYX,4,false,1,false,false,R2D_FLOAT32};
+    case NM_FMT_R32_UINT:return {FMT6_32_UINT,WZYX,4,false,1,true,false,R2D_INT32};
+    case NM_FMT_R32_SINT:return {FMT6_32_SINT,WZYX,4,false,1,true,true,R2D_INT32};
+    // 8 Bpp
+    case NM_FMT_RGBA16_UNORM:return {FMT6_16_16_16_16_UNORM,WZYX,8,false,15,false,false,R2D_FLOAT32};
+    case NM_FMT_RGBA16_SNORM:return {FMT6_16_16_16_16_SNORM,WZYX,8,false,15,false,true,R2D_FLOAT32};
+    case NM_FMT_RGBA16_FLOAT:return {FMT6_16_16_16_16_FLOAT,WZYX,8,false,15,false,false,R2D_FLOAT16};
+    case NM_FMT_RGBA16_UINT:return {FMT6_16_16_16_16_UINT,WZYX,8,false,15,true,false,R2D_INT16};
+    case NM_FMT_RGBA16_SINT:return {FMT6_16_16_16_16_SINT,WZYX,8,false,15,true,true,R2D_INT16};
+    case NM_FMT_RG32_FLOAT:return {FMT6_32_32_FLOAT,WZYX,8,false,3,false,false,R2D_FLOAT32};
+    case NM_FMT_RG32_UINT:return {FMT6_32_32_UINT,WZYX,8,false,3,true,false,R2D_INT32};
+    case NM_FMT_RG32_SINT:return {FMT6_32_32_SINT,WZYX,8,false,3,true,true,R2D_INT32};
+    // 16 Bpp
+    case NM_FMT_RGBA32_FLOAT:return {FMT6_32_32_32_32_FLOAT,WZYX,16,false,15,false,false,R2D_FLOAT32};
+    case NM_FMT_RGBA32_UINT:return {FMT6_32_32_32_32_UINT,WZYX,16,false,15,true,false,R2D_INT32};
+    case NM_FMT_RGBA32_SINT:return {FMT6_32_32_32_32_SINT,WZYX,16,false,15,true,true,R2D_INT32};
     default:return {FMT6_NONE,WZYX,0,false};
     }
 }
@@ -341,14 +402,27 @@ void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
     s.reg(GRAS_CL_VIEWPORT_ZCLAMP_MIN(A6XX,0,0.0f));s.reg(GRAS_CL_VIEWPORT_ZCLAMP_MAX(A6XX,0,1.0f));
     s.reg(RB_VIEWPORT_ZCLAMP_MIN(A6XX,0.0f));s.reg(RB_VIEWPORT_ZCLAMP_MAX(A6XX,1.0f));
     s.reg(GRAS_CL_GUARDBAND_CLIP_ADJ(A6XX,.horz=255,.vert=255));
-    s.reg(GRAS_CL_CNTL(A6XX,.zero_gb_scale_z=true,.vp_clip_code_ignore=true));
-    s.reg(GRAS_SU_CNTL(A6XX,.front_cw=p.frontCW,.linehalfwidth=0.5f));
+    s.reg(GRAS_CL_CNTL(A6XX,.clip_disable=p.vp_xform_disable,
+                       .znear_clip_disable=(p.depth_clip_clamp||p.vp_xform_disable),
+                       .zfar_clip_disable=(p.depth_clip_clamp||p.vp_xform_disable),
+                       .z_clamp_enable=!p.vp_xform_disable,.zero_gb_scale_z=!p.neg1_to_1,
+                       .vp_clip_code_ignore=true,.vp_xform_disable=p.vp_xform_disable,
+                       .persp_division_disable=p.vp_xform_disable));
+    s.reg(GRAS_SU_POLY_OFFSET_SCALE(A6XX,.gras_su_poly_offset_scale=p.slope_scale));
+    s.reg(GRAS_SU_POLY_OFFSET_OFFSET(A6XX,.gras_su_poly_offset_offset=p.depth_bias));
+    s.reg(GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A6XX,.gras_su_poly_offset_offset_clamp=p.depth_bias_clamp));
+    s.reg(GRAS_SU_POINT_MINMAX(A6XX,.min=0.0625f,.max=4092.0f));
+    s.reg(GRAS_SU_POINT_SIZE(A6XX,.gras_su_point_size=1.0f));
+    s.reg(GRAS_SU_CNTL(A6XX,.cull_front=(p.cull_mode==NM_CULL_FRONT),
+                       .cull_back=(p.cull_mode==NM_CULL_BACK),
+                       .front_cw=p.frontCW,.linehalfwidth=0.5f,.poly_offset=p.poly_offset));
     s.reg(PC_CNTL(A6XX));
     s.reg(PC_STEREO_RENDERING_CNTL(A6XX));s.reg(A6XX_VFD_STEREO_RENDERING_CNTL());
     s.reg(VPC_RAST_STREAM_CNTL(A6XX));s.reg(VPC_SO_CNTL(A6XX));
     s.reg(VPC_SO_OVERRIDE(A6XX,true));
-    s.reg(VPC_RAST_CNTL(A6XX,POLYMODE6_TRIANGLES));
-    s.reg(PC_DGEN_RAST_CNTL(A6XX,POLYMODE6_TRIANGLES));
+    const auto polyMode=p.wireframe?POLYMODE6_LINES:POLYMODE6_TRIANGLES;
+    s.reg(VPC_RAST_CNTL(A6XX,polyMode));
+    s.reg(PC_DGEN_RAST_CNTL(A6XX,polyMode));
     s.reg(A6XX_RB_DEPTH_CNTL());s.reg(A6XX_RB_STENCIL_CNTL());s.reg(GRAS_SU_DEPTH_CNTL(A6XX));
     s.reg(A6XX_RB_LRZ_CNTL());s.reg(GRAS_LRZ_CNTL(A6XX));const auto zmode=p.lateZ?A6XX_LATE_Z:A6XX_EARLY_Z;
     s.reg(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode=zmode));
@@ -367,8 +441,10 @@ void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
             if(i<p.mrt_count && p.mrts[i].blend)blend_mask|=(1u<<i);
         }
     }
-    s.reg(SP_BLEND_CNTL(A6XX,.enable_blend=blend_mask,.independent_blend_en=true));
-    s.reg(A6XX_RB_BLEND_CNTL(.blend_reads_dest=blend_mask,.independent_blend=true,.sample_mask=0xffff));
+    s.word(pm4_pkt4_hdr(REG_A6XX_RB_BLEND_CONSTANT_RED_FP32,4));
+    for(uint32_t w:p.blend_color)s.word(w);
+    s.reg(SP_BLEND_CNTL(A6XX,.enable_blend=blend_mask,.independent_blend_en=true,.dual_color_in_enable=p.blend_dual_src));
+    s.reg(A6XX_RB_BLEND_CNTL(.blend_reads_dest=blend_mask,.independent_blend=true,.dual_color_in_enable=p.blend_dual_src,.sample_mask=0xffff));
     s.reg(A6XX_RB_SRGB_CNTL(.srgb_mrt0=srgb[0],.srgb_mrt1=srgb[1],.srgb_mrt2=srgb[2],.srgb_mrt3=srgb[3]));
     s.reg(A6XX_SP_SRGB_CNTL(.srgb_mrt0=srgb[0],.srgb_mrt1=srgb[1],.srgb_mrt2=srgb[2],.srgb_mrt3=srgb[3]));
     s.reg(GRAS_LRZ_MRT_BUFFER_INFO_0(A6XX,.color_format=fb.colors[0].va?render_format(fb.colors[0].format).hw:FMT6_NONE));
@@ -507,13 +583,14 @@ bool nm_spx_validate_stages(const NmAirCompiledShader *v,const NmAirCompiledShad
     if(a.chip_id!=NM_AIR_CHIP_ADRENO_680_1 || b.chip_id!=a.chip_id ||
        a.stage!=NM_AIR_STAGE_VERTEX || b.stage!=NM_AIR_STAGE_FRAGMENT)return deny("stage");
     if(a.attr_in>16)return deny("attr");
-    if(a.vs_clip_mask)return deny("clip");
+    if(a.vs_clip_mask>0xffu)return deny("clip");
     if(b.fs_mrt_written_mask&~0xfu)return deny("mrt mask");
     if(b.fb_fetch_mask&~0xfu)return deny("fb fetch");
     if(b.num_sampler_prefetch>4)return deny("prefetch count");
     if(b.fs_fragcoord_compmask>15)return deny("fragcoord");
-    if(b.flags&NM_AIR_REFL_DUAL_SRC_BLEND)return deny("dual src");
-    if(b.flags&(NM_AIR_REFL_WRITES_DEPTH|NM_AIR_REFL_WRITES_SMASK|NM_AIR_REFL_SAMPLE_SHADING))return deny("fs output flags");
+    if((b.flags&NM_AIR_REFL_DUAL_SRC_BLEND) &&
+       ((b.fs_mrt_written_mask&~0x3u)!=0 || b.fs_mrt_regid[1]>=Invalid))return deny("dual src");
+    if(b.flags&(NM_AIR_REFL_WRITES_SMASK|NM_AIR_REFL_SAMPLE_SHADING))return deny("fs output flags");
     if(b.num_sampler_prefetch){
         if(b.prefetch_bary_type>=7)return deny("prefetch bary");
         unsigned ij=b.fs_ij_regid[b.prefetch_bary_type];
@@ -537,16 +614,17 @@ bool nm_spx_validate_stages(const NmAirCompiledShader *v,const NmAirCompiledShad
             if(x.access&NM_AIR_ACCESS_WRITE || x.desc_slot>=256 ||
                x.desc_set!=(sh==v?0u:1u))return deny("binding set/access");
             if(x.kind==NM_AIR_BIND_FRAMEBUFFER_FETCH && sh==f && x.metal_index<4 && (b.fb_fetch_mask&(1u<<x.metal_index)))continue;
-            // The shared A6xx packer provides ordinary 2D/array and 3D
-            // read-only descriptors. 3D must not be an array or cube.
-            if(x.kind==NM_AIR_BIND_TEXTURE && sh==f &&
-               (x.tex_dim==2 || (x.tex_dim==3 && !x.tex_array)))continue;
-            if(sh==f && (x.kind==NM_AIR_BIND_SAMPLER||x.kind==NM_AIR_BIND_INLINE_SAMPLER))continue;
+            // The shared A6xx packer provides 1D, 2D/array, non-array 3D,
+            // and Cube/CubeArray read-only descriptors in VS and FS.
+            if(x.kind==NM_AIR_BIND_TEXTURE &&
+               (x.tex_dim==1 || x.tex_dim==2 || (x.tex_dim==3 && !x.tex_array) || x.tex_dim==4))continue;
+            if(x.kind==NM_AIR_BIND_SAMPLER||x.kind==NM_AIR_BIND_INLINE_SAMPLER)continue;
             if(x.kind!=NM_AIR_BIND_BUFFER_DEVICE && x.kind!=NM_AIR_BIND_BUFFER_CONSTANT)return deny("resource kind/dimension");
         }
     }
     const bool linked=nm_air_link_vs_fs(&a,&b,&p.link)==NM_AIR_OK && p.link.vs_out_count>0 &&
-           p.link.vs_out_count<=32 && p.link.stride_in_vpc<=128 && p.link.pos_loc<128;
+           p.link.vs_out_count<=32 && p.link.stride_in_vpc<=128 && p.link.pos_loc<128 &&
+           p.link.clip_mask==a.vs_clip_mask;
     return linked||deny("linkage");
 }
 
