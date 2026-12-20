@@ -373,7 +373,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
-#if defined(NM_SPX_GEN6)
+#if defined(NM_SPX_GEN6) && !defined(NM_SPX_SPARSE_RA)
     // No SP_{VS,PS}_PVT_MEM_BASE is allocated by the A680 emitter.
     // Reject excessive pressure in IR3 RA, before attempting to spill.
     // Waiting until reflection is too late for speculative CA pipelines.
@@ -640,7 +640,9 @@ const char *nm_air_compiler_revision(void) {
         std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
-#ifdef NM_SPX_GEN6
+#ifdef NM_SPX_SPARSE_RA
+        tag += "-g6ubo1-pvt-live3";
+#elif defined(NM_SPX_GEN6)
         tag += "-g6ubo1-nopvt-lim1";
 #endif
         if (force_fine_deriv) tag += "-finederiv";
@@ -2700,6 +2702,14 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return res.status;
     }
 
+#ifdef NM_SPX_GEN6
+    if (std::getenv("NM_SPX_TRACE_BATCH") && res.reflection.instrlen_blocks>64)
+        std::fprintf(stderr,"SPX large shader %.100s size=%zu blocks=%u regs=%u/%u pvt=%u const=%u flags=%x branch=%u\n",
+                     entry->func_name.c_str(),res.ir3_bytes.size(),res.reflection.instrlen_blocks,
+                     res.reflection.full_reg_footprint,res.reflection.half_reg_footprint,
+                     res.reflection.pvtmem_size_bytes,res.reflection.constlen_vec4s,
+                     res.reflection.flags,res.reflection.branchstack);
+#endif
     out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
     if (!out_shader->ir3_bytes) {
         out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");

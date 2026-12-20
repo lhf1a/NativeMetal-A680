@@ -14,7 +14,9 @@ struct TestWire {
         NmRenderPipelinePayload pso{};
         NmRenderPipelineMrtExtPayload ex{};
         NmRenderPipelineLinkageExtPayload link{};
+        NmRenderPipelineExt2Payload x{};
     } pd;
+    NmVertexInputPayload vb{};
 };
 int main(){
     TestWire w{};
@@ -25,7 +27,7 @@ int main(){
     h.address_space_generation=1;h.command_count=5;h.resource_count=4;
     h.resources_offset=offsetof(TestWire,rs);h.resources_bytes=4*sizeof(w.rs[0]);
     h.commands_offset=offsetof(TestWire,c);h.commands_bytes=h.command_count*sizeof(*w.c);
-    h.payload_offset=offsetof(TestWire,pd);h.payload_bytes=sizeof(w.pd);
+    h.payload_offset=offsetof(TestWire,pd);h.payload_bytes=sizeof(w.pd)+sizeof(w.vb);
     h.relocs_offset=h.fences_offset=h.total_bytes;
     uint64_t addresses[]={rt,vs,fs,desc};
     for(int i=0;i<4;i++){
@@ -55,6 +57,95 @@ int main(){
     auto ok=run();if(ok!=NM_EMIT_OK)std::fprintf(stderr,"positive control status=%d\n",int(ok));
     assert(ok==NM_EMIT_OK&&out.words.size()==492&&out.segments.size()==1);
     auto reject=[&](){assert(run()!=NM_EMIT_OK);assert(out.words.empty() && out.segments.empty());};
+    // 1,315 is a real large shader size, not a limit: only 64 blocks
+    // should be preloaded. FS and VS addresses must remain independent.
+    {
+        spx680::Layout mem{};
+        assert(spx680::layout(1,mem)&&mem.item==512&&mem.perSP==4194304&&mem.bytes==16777216);
+        assert(spx680::layout(513,mem)&&mem.item==1024&&mem.bytes==33554432);
+        assert(spx680::layout(4096,mem)&&mem.bytes==134217728);
+        assert(!spx680::layout(4097,mem)&&!spx680::layout(UINT32_MAX,mem));
+        auto &e=w.pd.x;
+        h.resource_count=5;h.resources_bytes=sizeof(w.rs);
+        auto &lease=w.rs[4];lease=w.rs[0];lease.token.id=5;
+        lease.gpu_addr.va=e.fs_pvtmem_va=0x120000000ull;
+        lease.gpu_addr.size_bytes=16777216;
+        e.fs_pvtmem_size_per_item=512;e.fs_pvtmem_total_size=4194304;
+        e.ext2_flags=NM_EXT2_FLAG_FS_PVT_PER_WAVE;
+        p.fs_instrlen=1315;p.fs_constlen_vec4s=408;
+        w.rs[2].gpu_addr.size_bytes=1315*128;
+        w.pd.link.flags=NM_LINK_FLAG_FS_HAS_KILL;
+        assert(run()==NM_EMIT_OK);
+        auto reg=[&](uint32_t r,unsigned n=1){
+            auto h=pm4_pkt4_hdr(r,n);
+            auto i=std::find(out.words.begin(),out.words.end(),h);
+            assert(i!=out.words.end()&&size_t(out.words.end()-i)>n);
+            return i+1;
+        };
+        assert(*reg(REG_A6XX_SP_PS_INSTR_SIZE)==1315);
+        assert(*reg(REG_A6XX_SP_PS_PVT_MEM_PARAM)==1);
+        assert(*reg(REG_A6XX_SP_PS_PVT_MEM_SIZE)==(1024u|0x80000000u));
+        assert(*reg(REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET)==2048);
+        assert(*reg(REG_A6XX_SP_PS_PVT_MEM_BASE,2)==0x20000000);
+        assert(reg(REG_A6XX_SP_PS_PVT_MEM_BASE,2)[1]==1);
+        assert(*reg(REG_A6XX_RB_DEPTH_PLANE_CNTL)==A6XX_LATE_Z);
+        auto load=CP_LOAD_STATE6_0(.state_type=ST6_SHADER,.state_src=SS6_INDIRECT,
+              .state_block=SB6_FS_SHADER,.num_unit=64);
+        assert(std::count(out.words.begin(),out.words.end(),lo(load.value))==1);
+        lease.gpu_addr.size_bytes--;reject();lease.gpu_addr.size_bytes++;
+        lease.visibility.gpu_access_mask=1;reject();lease.visibility.gpu_access_mask=3;
+        e.fs_pvtmem_va++;reject();e.fs_pvtmem_va--;
+        e.fs_pvtmem_total_size/=2;reject();e.fs_pvtmem_total_size*=2;
+        e.fs_pvtmem_size_per_item=1024;reject();e.fs_pvtmem_size_per_item=512;
+        p.vs_constlen_vec4s=105;reject();p.vs_constlen_vec4s=0;
+        p.fs_instrlen=1316;reject();p.fs_instrlen=1;
+        e={};e.ext2_flags=NM_EXT2_FLAG_VS_PVT_PER_WAVE;reject();e={};
+        e.vs_pvtmem_va=lease.gpu_addr.va;e.vs_pvtmem_size_per_item=512;e.vs_pvtmem_total_size=4194304;
+        assert(run()==NM_EMIT_OK&&*reg(REG_A6XX_SP_VS_PVT_MEM_PARAM)==1);
+        assert(*reg(REG_A6XX_SP_VS_PVT_MEM_SIZE)==1024);
+        e={};w.pd.link.flags=0;p.fs_constlen_vec4s=0;
+        w.rs[2].gpu_addr.size_bytes=4096;
+        h.resource_count=4;h.resources_bytes=4*sizeof(w.rs[0]);lease={};
+        puts("Gen6 PVT: VS, FS, per-wave, 1315 blocks / 64 preload, discard, 8 rejects PASS");
+    }
+    // Match the textured CA transition: a VFD-backed quad followed
+    // by a vertex-ID shader (no new SET_VERTEX_BUFFERS) with PSIZE.
+    {
+        auto save=w;
+        auto &vb=w.vb;
+        vb.binding_count=1;vb.attr_count=3;
+        vb.bindings[0]={desc,256,32,0};
+        for(unsigned j=0;j<3;j++) vb.attrs[j]={0,j*8,NM_VTX_FMT_FLOAT2,0x304+j*4};
+        w.c[7]=w.c[4];
+        w.c[6]=w.c[3];w.c[5]=w.c[1];w.c[4]=w.c[3];
+        w.c[3]={};w.c[3].opcode=NM_CMD_SET_VERTEX_BUFFERS;
+        w.c[3].payload_bytes=sizeof(vb);w.c[3].payload_offset=offsetof(TestWire,vb)-offsetof(TestWire,pd);
+        h.command_count=8;h.commands_bytes=8*sizeof(w.c[0]);
+        p.vpc_stride=27;p.pos_loc=22;p.psize_loc=26;p.num_nonpos_var=22;
+        p.vs_out_count=3;p.vs_out_reg[1]=0x0119;p.vs_vpc_dst[0]=(26u<<16)|(22u<<8);
+        w.pd.x.ext2_flags=NM_EXT2_FLAG_HAS_PSIZE;
+        assert(run()==NM_EMIT_OK);
+        uint32_t cnt=0,last=~0u,pc=0,loc=0;
+        unsigned drawn=0;
+        for(size_t j=0;j<out.words.size();){
+            uint32_t word=out.words[j++];
+            unsigned n=(word>>28)==7?word&0x3fff:word&127;
+            assert(n<=out.words.size()-j);
+            if(word==pm4_pkt4_hdr(REG_A6XX_VFD_CNTL_0,1))cnt=out.words[j];
+            if(word==pm4_pkt4_hdr(PC_VS_CNTL(A6XX).reg,1))pc=out.words[j];
+            if(word==pm4_pkt4_hdr(VPC_VS_CNTL(A6XX).reg,1))loc=(out.words[j]>>16)&255;
+            if(word==pm4_pkt7_hdr(CP_DRAW_INDX_OFFSET,3)){
+                ++drawn;
+                fprintf(stderr,"PSO transition draw=%u fetch=0x%x PC_VS=0x%x psizeLoc=%u\n",drawn,cnt,pc,loc);
+                if(drawn==1)assert(cnt);else last=cnt;
+            }
+            j+=n;
+        }
+        if(drawn!=2||last!=0||!(pc&A6XX_PC_VS_CNTL_PSIZE)||loc!=26)return 77;
+        p.psize_loc=27;reject();p.psize_loc=24;reject();p.psize_loc=255;reject();
+        w=save;
+        puts("Gen6: reset VFD at bind, PSIZE PC/VPC agreement + 3 rejects PASS");
+    }
     c.layout=NM_LAYOUT_UBWC_4;reject();c.layout=NM_LAYOUT_LINEAR;
     p.blend_enable=1;p.src_rgb_factor=NM_BLEND_SRC1_ALPHA;reject();
     p.src_rgb_factor=NM_BLEND_SRC_ALPHA;p.dst_rgb_factor=NM_BLEND_ONE_MINUS_SRC_ALPHA;p.dst_alpha_factor=NM_BLEND_ONE;

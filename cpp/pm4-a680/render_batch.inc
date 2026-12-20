@@ -63,20 +63,25 @@ bool set_blend(Pipeline &p,const NmRenderPipelinePayload &rp) {
 bool set_pipeline(Pipeline &p,const NmRenderPipelinePayload &rp,
                   const NmRenderPipelineLinkageExtPayload &linkage) {
     if(rp.sample_count!=1||rp.fill_mode||rp.cull_mode||(rp.fs_flags&0xfe01u)||(rp.vs_flags&1u)||
-       !rp.vs_instrlen||!rp.fs_instrlen||rp.vs_instrlen>64||rp.fs_instrlen>64||
+       !rp.vs_instrlen||!rp.fs_instrlen||rp.vs_instrlen>spx680::MaxBlocks||rp.fs_instrlen>spx680::MaxBlocks||
        rp.vs_full_regs>63||rp.fs_full_regs>63||rp.vs_half_regs||rp.fs_half_regs||
        rp.vs_branchstack>63||rp.fs_branchstack>63||!rp.vpc_stride||rp.vpc_stride>128||
        rp.pos_loc+uint64_t(4)>rp.vpc_stride||rp.num_nonpos_var>124||!rp.vs_out_count||
        rp.vs_out_count>32||rp.vfd_vertex_regid>Invalid||rp.vfd_instance_regid>Invalid||
-       rp.ps_output_regid>=Invalid||rp.vs_constlen_vec4s>128||rp.fs_constlen_vec4s>128||
+       rp.ps_output_regid>=Invalid||rp.vs_constlen_vec4s>spx680::MaxConst||rp.fs_constlen_vec4s>spx680::MaxConst||
        linkage.fs_fragcoord_compmask>15||linkage.fs_coord_xy_regid>Invalid||
        linkage.fs_coord_zw_regid>Invalid||linkage.flags&(NM_LINK_FLAG_SAMPLE_SHADING|
-       NM_LINK_FLAG_DUAL_SRC_BLEND|NM_LINK_FLAG_FS_HAS_KILL|NM_LINK_FLAG_FRAG_FACE))return false;
+       NM_LINK_FLAG_DUAL_SRC_BLEND|NM_LINK_FLAG_FRAG_FACE))return false;
+    if(rp.psize_loc!=255u&&(rp.psize_loc>=rp.vpc_stride ||
+       (rp.psize_loc>=rp.pos_loc&&rp.psize_loc<rp.pos_loc+4u)))return false;
     if(!set_blend(p,rp))return false;
     p.vs_blocks=rp.vs_instrlen;p.ps_blocks=rp.fs_instrlen;
     p.vs_full=rp.vs_full_regs;p.ps_full=rp.fs_full_regs;
     p.ps_branch=rp.fs_branchstack;p.vs_branch=rp.vs_branchstack;
     p.vs_const=(rp.vs_constlen_vec4s+3u)&~3u;p.ps_const=(rp.fs_constlen_vec4s+3u)&~3u;
+    if(p.vs_const+p.ps_const>spx680::MaxConst)return false;
+    p.lateZ=linkage.flags&(NM_LINK_FLAG_FS_HAS_KILL|NM_LINK_FLAG_FORCE_LATE_Z);
+    p.eoq=linkage.flags&NM_LINK_FLAG_PREFETCH_END_OF_QUAD;
     p.vertex_id=rp.vfd_vertex_regid;p.instance_id=rp.vfd_instance_regid;
     p.color_id=rp.ps_output_regid;p.half=(rp.fs_flags&4)!=0;p.wide=(rp.fs_flags&2)!=0;
     p.fetch=(rp.fs_flags&0x100u)!=0;
@@ -385,7 +390,7 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
                     ++clears;
                 }
             }
-            rt=c.va;active=true;vs=fs=table[0]=table[1]=0;
+            vertex={};rt=c.va;active=true;vs=fs=table[0]=table[1]=0;
             p={};constants.clear();std::memset(ubos,0,sizeof(ubos));haveViewport=false;dirty=false;
             if(c.load_action==NM_LOAD_ACTION_CLEAR){
                 if(!clear_color(s,fb,rt,done,c.clear_value))return deny("clear");
@@ -403,10 +408,32 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             if(log)std::fprintf(stderr,"Gen6 PSO regs=%u/%u blocks=%u/%u c=%u/%u coord=%x ij=%u blend=%u vary=%u stride=%u flags=%x\n",
                 rp.vs_full_regs,rp.fs_full_regs,rp.vs_instrlen,rp.fs_instrlen,rp.vs_constlen_vec4s,rp.fs_constlen_vec4s,
                 l.fs_fragcoord_compmask,l.fs_ij_regid[0],rp.blend_enable,rp.num_nonpos_var,rp.vpc_stride,l.flags);
-            p={};constants.clear();
+            // VFD destinations are shader registers, not persistent Metal
+            // buffer bindings. The frontend re-emits attributes on a bind
+            // only if this PSO has vertex attributes. Never replay a prior
+            // vertex layout over a new bufferless/vertex-ID shader.
+            p={};vertex={};constants.clear();
             if(!set_pipeline(p,rp,l))return deny("shader or blend");
             if(!resource(rp.vs_va,128ull*p.vs_blocks,128)||!resource(rp.fs_va,128ull*p.ps_blocks,128))
                 return deny("shader allocation");
+            if(cmd.payload_bytes>offset+sizeof(l)){
+                NmRenderPipelineExt2Payload e{};
+                if(cmd.payload_bytes!=offset+sizeof(l)+sizeof(e))return deny("extended PSO size");
+                std::memcpy(&e,payload+offset+sizeof(l),sizeof(e));
+                if((e.ext2_flags&NM_EXT2_FLAG_HAS_PSIZE)&&rp.psize_loc==255u)
+                    return deny("missing PSIZE location");
+                if(e.clip_mask||e.ext2_flags&(NM_EXT2_FLAG_RASTER_DISCARD|NM_EXT2_FLAG_ALPHA_TO_ONE|
+                   NM_EXT2_FLAG_ALPHA_TO_COVERAGE|NM_EXT2_FLAG_LOGIC_OP_ENABLE))return deny("extended raster state");
+                p.vsScratch={e.vs_pvtmem_va,e.vs_pvtmem_size_per_item,e.vs_pvtmem_total_size,
+                             bool(e.ext2_flags&NM_EXT2_FLAG_VS_PVT_PER_WAVE)};
+                p.psScratch={e.fs_pvtmem_va,e.fs_pvtmem_size_per_item,e.fs_pvtmem_total_size,
+                             bool(e.ext2_flags&NM_EXT2_FLAG_FS_PVT_PER_WAVE)};
+                if(!p.vsScratch.check(resource)||!p.psScratch.check(resource))return deny("private allocation");
+                if(log&&(p.vsScratch.va||p.psScratch.va))
+                    std::fprintf(stderr,"Gen6 private item=%u/%u perSP=%u/%u wave=%u/%u\n",
+                          p.vsScratch.item,p.psScratch.item,p.vsScratch.perSP,p.psScratch.perSP,
+                          unsigned(p.vsScratch.wave),unsigned(p.psScratch.wave));
+            }
             vs=rp.vs_va;fs=rp.fs_va;break;
         }
         case NM_CMD_SET_GRAPHICS_BINDLESS:{
@@ -421,9 +448,9 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             break;
         }
         case NM_CMD_SET_GRAPHICS_CONSTANTS:{
-            if((a[0]!=0 && a[0]!=4)||a[1]>=128 || !vs || cmd.payload_bytes>2048)return deny("constant stage");
+            if((a[0]!=0 && a[0]!=4)||a[1]>=spx680::MaxConst || !vs || cmd.payload_bytes>spx680::MaxConst*16)return deny("constant stage");
             uint64_t count=cmd.payload_bytes?(cmd.payload_bytes+15u)/16:a[3];
-            if(!count||count>128-a[1]||(!cmd.payload_bytes &&
+            if(!count||count>spx680::MaxConst-a[1]||(!cmd.payload_bytes &&
                 (count%4||a[1]%4||!resource(a[2],count*16,64))))return deny("constant extent");
             Constant cn{unsigned(a[0]),unsigned(a[1]),unsigned(count),payload,cmd.payload_bytes,cmd.payload_bytes?0:a[2]};
             auto found=std::find_if(constants.begin(),constants.end(),[&](const Constant &v){
@@ -487,6 +514,8 @@ NmEmitStatus emit_gen6(const uint8_t *bytes,const NmCommandBatchHeader &h,
             depth.bind(s);
             p.fragment_table=table[1];
             program(s,p,vs,fs,table[0]);
+            if(log)std::fprintf(stderr,"Gen6 draw=%u vfd=%u psize=%u stride=%u indexed=%d\n",
+                         draws,vertex.attr_count,p.link.psize_loc,p.link.stride_in_vpc,int(indexed));
             if((vertex.attr_count||vertex.binding_count)&&!vertex_input(s,vertex,resource))return deny("VFD binding");
             if(haveViewport&&!viewport(s,fb,view))return deny("viewport");
             if(p.fetch && !feedback(s,fb,rt,done))return deny("feedback descriptor");

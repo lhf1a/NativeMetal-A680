@@ -64,7 +64,7 @@ def main():
     air = ROOT/'cpp/air-to-nir'
     objc = ROOT/'objc/NativeAdrenoMetalV2'
     base = ['clang++','-target','arm64-apple-macos27.0','-mcpu=cortex-a76','-mbranch-protection=none','-isysroot',sdk]
-    flags = ['-DNM_SPX_GEN6=1','-std=c++20','-O2','-DNDEBUG','-g0','-fPIC','-fno-exceptions','-fno-rtti',
+    flags = ['-DNM_SPX_GEN6=1','-DNM_SPX_SPARSE_RA=1','-std=c++20','-O2','-DNDEBUG','-g0','-fPIC','-fno-exceptions','-fno-rtti',
              '-fvisibility-inlines-hidden','-include',HERE/'arm64_only.h','-I',ROOT/'schema/include',
              '-I',pm4/'include','-I',pm4/'third_party/mesa-registers/generated',
              '-I',pm4/'third_party/mesa-registers','-I',air/'include','-I',air/'src',
@@ -130,6 +130,9 @@ def main():
             rust=pool.submit(build_rust)
             objects=list(pool.map(compile_one,sources))
             archive=rust.result()
+        # Override only the two RA objects before the static Mesa archive.
+        from sparse_ir3 import compile_ra
+        objects.extend(compile_ra(w,src,mesa,base,run))
         bundle=w/'NativeAdrenoMetal.bundle'
         c=bundle/'Contents'
         exe=c/'MacOS/NativeAdrenoMetal'

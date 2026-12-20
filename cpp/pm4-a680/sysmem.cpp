@@ -4,6 +4,7 @@
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "descriptor.hpp"
+#include "private_mem.hpp"
 #include <algorithm>
 #include <cmath>
 #include "native_metal/command_batch.h"
@@ -30,7 +31,8 @@ struct Pipeline {
     uint64_t fragment_table=0;
     uint32_t instance_id=Invalid;
     uint32_t mask=15;
-    bool blend=false,fetch=false;
+    bool blend=false,fetch=false,lateZ=false,eoq=false;
+    spx680::Scratch vsScratch{}, psScratch{};
     adreno_rb_blend_factor src_rgb=FACTOR_ONE,dst_rgb=FACTOR_ZERO;
     adreno_rb_blend_factor src_a=FACTOR_ONE,dst_a=FACTOR_ZERO;
     a3xx_rb_blend_opcode rgb_op=BLEND_DST_PLUS_SRC,a_op=BLEND_DST_PLUS_SRC;
@@ -127,16 +129,22 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     s.reg(A6XX_SP_VS_INSTR_SIZE(p.vs_blocks));
     s.reg(A6XX_SP_VS_PROGRAM_COUNTER_OFFSET());
     s.address(REG_A6XX_SP_VS_BASE,code);
-    s.reg(A6XX_SP_VS_PVT_MEM_PARAM());s.reg(A6XX_SP_VS_PVT_MEM_SIZE());
-    s.reg(A6XX_SP_VS_PVT_MEM_STACK_OFFSET());
+    const auto &vsp=p.vsScratch;
+    s.reg(A6XX_SP_VS_PVT_MEM_PARAM(.memsizeperitem=vsp.item));
+    if(vsp.va)s.address(REG_A6XX_SP_VS_PVT_MEM_BASE,vsp.va);
+    s.reg(A6XX_SP_VS_PVT_MEM_SIZE(.totalpvtmemsize=vsp.perSP,.perwavememlayout=vsp.wave));
+    s.reg(A6XX_SP_VS_PVT_MEM_STACK_OFFSET(.offset=vsp.perSP));
     s.reg(A6XX_SP_PS_CNTL_0(.fullregfootprint=p.ps_full,.branchstack=p.ps_branch,.threadsize=wave,
                             .varying=vary,.lodpixmask=p.quad,.inoutregoverlap=true,.pixlodenable=p.pixlod,.mergedregs=true));
     s.reg(A6XX_SP_PS_INSTR_SIZE(p.ps_blocks));
     s.reg(A6XX_SP_PS_PROGRAM_COUNTER_OFFSET());
     s.address(REG_A6XX_SP_PS_BASE,frag);
-    s.reg(A6XX_SP_PS_PVT_MEM_PARAM());s.reg(A6XX_SP_PS_PVT_MEM_SIZE());
-    s.reg(A6XX_SP_PS_PVT_MEM_STACK_OFFSET());
-    s.reg(A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(.ij_write_disable=p.ij[0]==Invalid));
+    const auto &psp=p.psScratch;
+    s.reg(A6XX_SP_PS_PVT_MEM_PARAM(.memsizeperitem=psp.item));
+    if(psp.va)s.address(REG_A6XX_SP_PS_PVT_MEM_BASE,psp.va);
+    s.reg(A6XX_SP_PS_PVT_MEM_SIZE(.totalpvtmemsize=psp.perSP,.perwavememlayout=psp.wave));
+    s.reg(A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset=psp.perSP));
+    s.reg(A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(.ij_write_disable=p.ij[0]==Invalid,.endofquad=p.eoq));
     s.reg(A6XX_VFD_MODE_CNTL(.vertex=true,.instance=true));
     s.reg(A6XX_VFD_CNTL_0());
     s.reg(A6XX_VFD_CNTL_1(.regid4vtx=p.vertex_id,.regid4inst=p.instance_id,.regid4primid=Invalid,.regid4viewid=Invalid));
@@ -150,7 +158,9 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     s.reg(A6XX_SP_VS_OUTPUT_CNTL(.out=l.vs_out_count));
     for(unsigned i=0;i<(l.vs_out_count+1)/2;i++)s.reg(A6XX_SP_VS_OUTPUT_REG(i,.dword=l.vs_out_reg[i]));
     for(unsigned i=0;i<(l.vs_out_count+3)/4;i++)s.reg(A6XX_SP_VS_VPC_DEST_REG(i,.dword=l.vs_vpc_dst[i]));
-    s.reg(PC_VS_CNTL(A6XX,.stride_in_vpc=l.stride_in_vpc));
+    // PSIZE occupies an extra VPC component even for triangle draws.
+    // Both the primitive controller and the VPC must see that export.
+    s.reg(PC_VS_CNTL(A6XX,.stride_in_vpc=l.stride_in_vpc,.psize=l.psize_loc!=255u));
     s.reg(PC_PS_CNTL(A6XX));
     s.reg(VPC_VS_CNTL(A6XX,.stride_in_vpc=l.stride_in_vpc,.positionloc=l.pos_loc,.psizeloc=l.psize_loc));
     s.reg(VPC_VS_CLIP_CULL_CNTL(A6XX,.clip_dist_03_loc=255,.clip_dist_47_loc=255));
@@ -197,9 +207,9 @@ void program(Stream &s,const Pipeline &p,uint64_t code,uint64_t frag,uint64_t de
     }
     s.reg(SP_UPDATE_CNTL(A6XX,.gfx_bindless=dirty));
     s.cmd(CP_LOAD_STATE6_GEOM,{lo(CP_LOAD_STATE6_0(.state_type=ST6_SHADER,.state_src=SS6_INDIRECT,
-          .state_block=SB6_VS_SHADER,.num_unit=p.vs_blocks).value),lo(code),hi(code)});
+          .state_block=SB6_VS_SHADER,.num_unit=std::min(p.vs_blocks,spx680::InstructionCache)).value),lo(code),hi(code)});
     s.cmd(CP_LOAD_STATE6_FRAG,{lo(CP_LOAD_STATE6_0(.state_type=ST6_SHADER,.state_src=SS6_INDIRECT,
-          .state_block=SB6_FS_SHADER,.num_unit=p.ps_blocks).value),lo(frag),hi(frag)});
+          .state_block=SB6_FS_SHADER,.num_unit=std::min(p.ps_blocks,spx680::InstructionCache)).value),lo(frag),hi(frag)});
 }
 
 struct Frame {
@@ -251,8 +261,9 @@ void framebuffer(Stream &s,uint64_t target,Frame fb={},Pipeline p={}) {
     s.reg(VPC_RAST_CNTL(A6XX,POLYMODE6_TRIANGLES));
     s.reg(PC_DGEN_RAST_CNTL(A6XX,POLYMODE6_TRIANGLES));
     s.reg(A6XX_RB_DEPTH_CNTL());s.reg(A6XX_RB_STENCIL_CNTL());s.reg(GRAS_SU_DEPTH_CNTL(A6XX));
-    s.reg(A6XX_RB_LRZ_CNTL());s.reg(GRAS_LRZ_CNTL(A6XX));s.reg(A6XX_RB_DEPTH_PLANE_CNTL());
-    s.reg(GRAS_SU_DEPTH_PLANE_CNTL(A6XX));
+    s.reg(A6XX_RB_LRZ_CNTL());s.reg(GRAS_LRZ_CNTL(A6XX));const auto zmode=p.lateZ?A6XX_LATE_Z:A6XX_EARLY_Z;
+    s.reg(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode=zmode));
+    s.reg(GRAS_SU_DEPTH_PLANE_CNTL(A6XX,.z_mode=zmode));
     s.reg(A6XX_TPL1_RAS_MSAA_CNTL());s.reg(A6XX_TPL1_DEST_MSAA_CNTL(.msaa_disable=true));
     s.reg(GRAS_SC_RAS_MSAA_CNTL(A6XX));s.reg(GRAS_SC_DEST_MSAA_CNTL(A6XX,.msaa_disable=true));
     s.reg(A6XX_RB_RAS_MSAA_CNTL());s.reg(A6XX_RB_DEST_MSAA_CNTL(.msaa_disable=true));
@@ -365,41 +376,49 @@ bool nm_spx_validate_stages(const NmAirCompiledShader *v,const NmAirCompiledShad
                 r.half_reg_footprint,r.constlen_vec4s,r.pvtmem_size_bytes,r.shared_size_bytes,
                 r.attr_in,r.fs_mrt_written_mask,r.fb_fetch_mask,r.num_sampler_prefetch,
                 r.imm_word_count,r.constant_data_size,r.num_uavs,r.branchstack,r.binding_count);
-            for(unsigned i=0;r.bindings&&i<r.binding_count&&i<16;i++){
+            for(unsigned i=0;r.bindings&&i<r.binding_count&&i<48;i++){
                 const auto &bnd=r.bindings[i];
-                std::fprintf(stderr,"Gen6 reflection binding kind=%u set=%u slot=%u access=%u dimension=%u array=%u\n",
-                    bnd.kind,bnd.desc_set,bnd.desc_slot,bnd.access,bnd.tex_dim,bnd.tex_array);
+                std::fprintf(stderr,"Gen6 reflection binding kind=%u set=%u slot=%u access=%u dimension=%u array=%u index=%u\n",
+                    bnd.kind,bnd.desc_set,bnd.desc_slot,bnd.access,bnd.tex_dim,bnd.tex_array,bnd.metal_index);
             }
         }
     }
+    auto deny=[](const char *what){
+        if(std::getenv("NM_SPX_TRACE_BATCH"))std::fprintf(stderr,"SPX PSO refusal: %s\\n",what);
+        return false;
+    };
     // Accept by reflected capabilities, not shader names or digests.
     if(a.chip_id!=NM_AIR_CHIP_ADRENO_680_1 || b.chip_id!=a.chip_id ||
        a.stage!=NM_AIR_STAGE_VERTEX || b.stage!=NM_AIR_STAGE_FRAGMENT ||
        a.attr_in>16 || a.vs_clip_mask || b.fs_mrt_written_mask!=1 || b.fb_fetch_mask>1 ||
        b.num_sampler_prefetch || b.fs_fragcoord_compmask>15 ||
        (b.flags&(NM_AIR_REFL_DUAL_SRC_BLEND|NM_AIR_REFL_WRITES_DEPTH|NM_AIR_REFL_WRITES_SMASK|
-                 NM_AIR_REFL_SAMPLE_SHADING|NM_AIR_REFL_HAS_KILL|NM_AIR_REFL_FRAG_FACE)))return false;
+                 NM_AIR_REFL_SAMPLE_SHADING|NM_AIR_REFL_FRAG_FACE)))return deny("pipeline");
     for(const auto *sh:{v,f}){
         const auto &r=sh->reflection;
-        if(!r.instrlen_blocks||r.instrlen_blocks>64||sh->ir3_byte_count<128ull*r.instrlen_blocks||
-           r.pvtmem_size_bytes||r.shared_size_bytes||r.constlen_vec4s>128||r.branchstack>63||
+        if(!r.instrlen_blocks||r.instrlen_blocks>spx680::MaxBlocks||sh->ir3_byte_count<128ull*r.instrlen_blocks||
+           r.pvtmem_size_bytes>spx680::MaxPerFiber||r.shared_size_bytes||r.constlen_vec4s>spx680::MaxConst||r.branchstack>63||
            r.full_reg_footprint>63||r.half_reg_footprint||!(r.flags&NM_AIR_REFL_MERGED_REGS)||
-           (r.flags&NM_AIR_REFL_EARLY_PREAMBLE)||r.num_uavs||r.constant_data_size)return false;
+           (r.flags&NM_AIR_REFL_EARLY_PREAMBLE)||r.num_uavs||r.constant_data_size)return deny("register or program limit");
         if(r.binding_count && !r.bindings)return false;
         for(unsigned i=0;i<r.binding_count;i++){
             const auto &x=r.bindings[i];
             if(x.kind==NM_AIR_BIND_BUFFER_CONSTANT && x.desc_set==NM_AIR_DIRECT_UBO_DESC_SET &&
                x.desc_slot<16 && !(x.access&NM_AIR_ACCESS_WRITE))continue;
             if(x.access&NM_AIR_ACCESS_WRITE || x.desc_slot>=256 ||
-               x.desc_set!=(sh==v?0u:1u))return false;
+               x.desc_set!=(sh==v?0u:1u))return deny("binding set/access");
             if(x.kind==NM_AIR_BIND_FRAMEBUFFER_FETCH && sh==f && b.fb_fetch_mask==1 && x.metal_index==0)continue;
-            if(x.kind==NM_AIR_BIND_TEXTURE && sh==f && x.tex_dim==2 && !x.tex_array)continue;
+            // The shared A6xx packer provides ordinary 2D/array and 3D
+            // read-only descriptors. 3D must not be an array or cube.
+            if(x.kind==NM_AIR_BIND_TEXTURE && sh==f &&
+               (x.tex_dim==2 || (x.tex_dim==3 && !x.tex_array)))continue;
             if(sh==f && (x.kind==NM_AIR_BIND_SAMPLER||x.kind==NM_AIR_BIND_INLINE_SAMPLER))continue;
-            if(x.kind!=NM_AIR_BIND_BUFFER_DEVICE && x.kind!=NM_AIR_BIND_BUFFER_CONSTANT)return false;
+            if(x.kind!=NM_AIR_BIND_BUFFER_DEVICE && x.kind!=NM_AIR_BIND_BUFFER_CONSTANT)return deny("resource kind/dimension");
         }
     }
-    return nm_air_link_vs_fs(&a,&b,&p.link)==NM_AIR_OK && p.link.vs_out_count>0 &&
+    const bool linked=nm_air_link_vs_fs(&a,&b,&p.link)==NM_AIR_OK && p.link.vs_out_count>0 &&
            p.link.vs_out_count<=32 && p.link.stride_in_vpc<=128 && p.link.pos_loc<128;
+    return linked||deny("linkage");
 }
 
 #include "pm4_a740/descriptors_a740.h"

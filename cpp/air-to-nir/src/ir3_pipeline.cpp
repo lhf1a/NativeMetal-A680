@@ -2553,12 +2553,16 @@ bool count_ssa_def_cb(nir_def *def, void *state) {
 }
 
 static uint64_t stage_budget(uint32_t chip, bool compute, bool post) {
-    // SQ2 has 8 GiB shared with the desktop. Do not use the A7xx
-    // uber-shader budget for Gen6 with no private scratch. Bound the
-    // block x SSA estimate to 256/128 MiB (pre/post) per compilation.
-    // Apply after AIR specialization, never by symbol name or input hash.
-    if (chip == NM_AIR_CHIP_ADRENO_680_1)
+    if (chip == NM_AIR_CHIP_ADRENO_680_1) {
+#ifdef NM_SPX_SPARSE_RA
+        // No dense distance table. Keep a separate finite limit for NIR
+        // expansion/liveness and enforce 64 MiB inside the IR3 spiller.
+        // Bound actual liveness bitsets separately before and after RA.
+        return post ? 192ull*1024*1024 : 224ull*1024*1024;
+#else
         return post ? 16ull*1024*1024 : 32ull*1024*1024;
+#endif
+    }
     return ir3_spill_matrix_limit_for_stage(compute,post);
 }
 
@@ -11217,10 +11221,19 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     NmAirReflection ubo_div_refl{};
     apply_and_reflect_ubo_div_specs(nir, opts, ubo_div_refl);
 
+    // Large control-flow graphs on SQ2: retain a single variant and keep
+    // uniform loads near uses instead of hoisting across unrelated paths.
+    // Do not clone the whole NIR for an alternative occupancy heuristic.
+    const bool compact_gen6 = chip_id == NM_AIR_CHIP_ADRENO_680_1 &&
+        entry.stage == AirStage::Fragment &&
+        exceeds_ir3_spill_matrix_budget(nir,16ull*1024*1024,"compact",budget_err);
+    if (compact_gen6 && std::getenv("NM_SPX_TRACE_BATCH"))
+        std::fprintf(stderr, "SPX compact FS: single variant\n");
+
     nir_shader *pre_lsr_unroll_nir =
-        (!legacy_v34_mode() && shader_has_loop(nir)) ? nir_shader_clone(nullptr, nir) : nullptr;
+        (!compact_gen6 && !legacy_v34_mode() && shader_has_loop(nir)) ? nir_shader_clone(nullptr, nir) : nullptr;
     bool lsr_or_unroll_changed = false;
-    if (!legacy_v34_mode()) {
+    if (!compact_gen6 && !legacy_v34_mode()) {
         if (opt_loop_strength_reduction(nir)) {
             lsr_or_unroll_changed = true;
             opt_loop_strength_reduction(nir);
@@ -11312,7 +11325,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }();
     nir_shader *pre_licm_nir = nullptr;
     bool licm_changed = false;
-    if (!legacy_v34_mode() && !s_disable_licm && shader_has_loop(nir)) {
+    if (!compact_gen6 && !legacy_v34_mode() && !s_disable_licm && shader_has_loop(nir)) {
         pre_licm_nir = nir_shader_clone(nullptr, nir);
         const NmLicmMode lmode = s_licm_spec ? NmLicmMode::FullSpec : NmLicmMode::DomOnly;
         licm_changed = run_nm_licm(nir, lmode);
@@ -11328,7 +11341,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // v338: Promote loop-carried f16 PHIs whose only uses are f2f32 (e.g. WLE #67) with a
     // zero-spill / zero-occupancy-drop fallback clone.
     nir_shader *pre_f2f32_phi_nir = nullptr;
-    if (!legacy_v34_mode() && shader_has_loop(nir)) {
+    if (!compact_gen6 && !legacy_v34_mode() && shader_has_loop(nir)) {
         bool has_f16_phi = false;
         nir_foreach_function_impl (impl, nir) {
             nir_foreach_block (blk, impl) {
@@ -11354,22 +11367,22 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // introduces private-memory spilling (pvtmem_size > 0) or drops double_threadsize (W128->W64),
     // we cleanly fall back to conservative v47 hoisting with zero regressions.
     nir_shader *pre_hoist_nir =
-        (!legacy_v34_mode() &&
+        (!compact_gen6 && !legacy_v34_mode() &&
          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
     mark_speculatable_global_const_loads(nir);
-    hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
+    if (!compact_gen6) hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
     mark_speculatable_global_const_loads(nir);
     // Keep a pre-lower_global_to_ir3_base_offset clone for Compute/Fragment shaders so if
     // sharing 64-bit base pointers across long live ranges pushes a borderline 48-GPR shader
     // into private-memory spilling (pvtmem_size > 0), we fall back cleanly without spilling.
     nir_shader *pre_global_ir3_nir =
-        (!legacy_v34_mode() &&
+        (!compact_gen6 && !legacy_v34_mode() &&
          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
-    lower_global_to_ir3_base_offset(nir);
+    if (!compact_gen6) lower_global_to_ir3_base_offset(nir);
     lower_ssbo_aligned_offset_shift(nir);
     if (!legacy_v34_mode()) loop_iv_strength_reduce(nir);
     mark_nonuniform_bindless_accesses(nir);
@@ -11568,7 +11581,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return 0ULL;
     }();
     struct ir3_shader_options sh_opts{};
-    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+    if (compact_gen6 || (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
@@ -11659,7 +11672,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     nir_shader *w128_retry_nir =
         eligible_occ_clone ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *safe_delay_nir =
-        (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
+        (!compact_gen6 && safe_compiler && safe_compiler != compiler && nir_uses_fp16)
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
 

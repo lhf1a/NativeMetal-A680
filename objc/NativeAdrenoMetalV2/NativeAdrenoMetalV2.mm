@@ -502,6 +502,7 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 #define NM_V2_HAS_AIR_COMPILER 1
 #include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
 #ifdef NM_SPX_GEN6
+#include "../../cpp/pm4-a680/private_mem.hpp"
 extern "C" bool nm_spx_validate_stages(const NmAirCompiledShader *,const NmAirCompiledShader *);
 #endif
 #if __has_include("../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h")
@@ -1258,7 +1259,10 @@ static inline uint32_t nm_v2_air_compile_flags(uint32_t chipId,
                                                uint32_t rasterSampleCount) {
 #if defined(NM_SPX_GEN6)
     if (chipId == NM_AIR_CHIP_ADRENO_680_1) {
-        return NM_AIR_FLAG_BINDLESS | (isFragment ? NM_AIR_FLAG_FS_DESC_SET_1 : 0u);
+        // Keep declared half values in their native precision on A680;
+        // widening QuartzCore's entire control-flow graph overwhelms RA.
+        return NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS |
+               (isFragment ? NM_AIR_FLAG_FS_DESC_SET_1 : 0u);
     }
 #endif
     uint32_t flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
@@ -1528,9 +1532,20 @@ static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen
     return buf;
 }
 
+#ifdef NM_SPX_GEN6
+static inline BOOL nm_v2_compute_pvtmem_layout(uint32_t rawBytes, uint32_t *item,
+                                             uint32_t *perSP, uint64_t *total) {
+    spx680::Layout l;
+    if(!spx680::layout(rawBytes,l))return NO;
+    if(item)*item=l.item;
+    if(perSP)*perSP=l.perSP;
+    if(total)*total=l.bytes;
+    return YES;
+}
+#else
 // Mesa tu_shader.cc:2867-2898 / freedreno_devices.py:1078-1087 exact Adreno 740 (0x43050a01)
 // PVT_MEM sizing: 6 SP cores (num_ccu=6), 4096 fibers/SP (128 * 2 * 16).
-static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+static inline BOOL nm_v2_compute_pvtmem_layout(uint32_t rawBytes,
                                                     uint32_t *outPerItem,
                                                     uint32_t *outPerSp,
                                                     uint64_t *outTotalBo) {
@@ -1582,6 +1597,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     if (outTotalBo) *outTotalBo = totalBo;
     return YES;
 }
+
+#endif
 
 // D1-P0.4: Lightweight ref-counted owner of the Rust `NmV2Device *` and IOKit service port.
 // Held strongly by NMV2DeviceState AND by all GPU resource / PSO / event objects so surviving
@@ -1697,6 +1714,9 @@ static NSString *const kNMV2ErrorDomain = @"org.blu-sharky.NativeAdrenoMetalV2";
 static char kNMV2DeviceStateKey = 0;
 
 static NSError *nm_make_error(NSInteger code, NSString *msg) {
+#ifdef NM_SPX_GEN6
+    if (getenv("NM_SPX_TRACE_BATCH")) nm_v2_diag_logf("SPX error %ld: %s", (long)code,msg.UTF8String);
+#endif
     nm_v2_note_error_once("driver", code, msg);
     return [NSError errorWithDomain:kNMV2ErrorDomain
                                code:code
@@ -4336,6 +4356,15 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
         if (existing && existing->_res.token_id != 0 && existing->_res.size_bytes >= alignedBytes) {
             return existing;
         }
+#ifdef NM_SPX_GEN6
+        // Account for retained size buckets in both per-wave and per-fiber pools.
+        uint64_t retained = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            if (_wavePvtMemBOs[i]) retained += _wavePvtMemBOs[i]->_res.size_bytes;
+            if (_fiberPvtMemBOs[i]) retained += _fiberPvtMemBOs[i]->_res.size_bytes;
+        }
+        if (alignedBytes > (128ull<<20) || retained > (192ull<<20)-alignedBytes) return nil;
+#endif
         NmV2ResourceInfo info{};
         if (nm_v2_resource_alloc(_dev, NM_RES_BUFFER, alignedBytes, 4096, NM_FMT_NONE,
                                  (uint32_t)std::min<uint64_t>(alignedBytes, UINT32_MAX), 1u,
@@ -44550,7 +44579,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
     if (fn->_pvtmemSizeBytes > 0u) {
         uint64_t pvtTotalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
+        if (!nm_v2_compute_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
             return nil;
         }
@@ -45529,7 +45558,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (vsFn->_pvtmemSizeBytes > 0u) {
         uint32_t perItem = 0u, perSp = 0u;
         uint64_t totalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(vsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+        if (!nm_v2_compute_pvtmem_layout(vsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
             !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
@@ -45544,7 +45573,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (fsFn->_pvtmemSizeBytes > 0u) {
         uint32_t perItem = 0u, perSp = 0u;
         uint64_t totalBo = 0ULL;
-        if (!nm_v2_compute_a740_pvtmem_layout(fsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+        if (!nm_v2_compute_pvtmem_layout(fsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
             !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);

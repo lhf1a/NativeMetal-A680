@@ -195,13 +195,10 @@ an image on the basis of structural bundle checks or visible client windows.
   and viewport, clear/load/store and color feedback. The per-IB caps are
   256 draws, 32 passes and 4096 commands, not performance guarantees.
   One linear BGRA8/RGBA8Unorm target (at most 4096 per dimension), optional
-  D32Float tiled depth, one sample. No MRT, stencil, general UBWC 3 rendering,
-  private shader scratch or A7xx UBWC 4. The UBWC smoke path is separate.
+  D32Float tiled depth, one sample. No MRT, stencil, general UBWC 3 rendering
+  or A7xx UBWC 4. The UBWC smoke path is separate.
 * Use direct ST6_UBO rather than the compiler's promoted-uniform convention.
-  The SPX compiler cannot allocate private scratch; reject excess pressure
-  before IR3 spill. Bound the block-count times SSA-definition estimate
-  to 32/16 Mi pairs before/after NIR finalization, not a process RSS limit.
-  Rejections are errors, never a switch to another driver.
+  Reject unsupported PSOs instead of switching to another driver.
 * `--texture`, `--linear-filter`, `--blend`, `--multi-pass`, `--layers`
   run actual Metal encoder work. The 512x256 tests compare all 131072 pixels
   against a separate CPU reference on iterations 0 and 9, then hand the
@@ -226,7 +223,7 @@ Upstream: [NativeMetal](https://github.com/UniXNU/NativeMetal) and the
 [UniXNU GPU porting guide](https://unixnu.com/porting/gpu). This fork is independent;
 its board support is not an upstream verification claim.
 
-SPX result (0x17b, 26C5035r, A680.1): the 7 benchmark cases and five
+Historical 1b56489 result (0x17b, 26C5035r, A680.1): the 7 benchmark cases and five
 application modes above passed. Both CA modes **failed**. The sRGB case
 produced eight correct moving frames and a visible window, but asynchronous
 creation of the generic `fixed_frag_lph_cpf` fragment function aborted the
@@ -239,3 +236,49 @@ for that shader. Do not remove the guard to bypass the failure. Remaining:
 reduce generic IR pressure / support bounded scratch and large programs,
 pass both CA cases including teardown, then demonstrate actual native
 WindowServer operation independently of the application renderer.
+
+## Gen6 large programs and private memory
+
+The bundle uses `sparse_ir3.py` to rebuild two SHA-pinned Mesa IR3 objects
+in the temporary NFS slot. The original checkout, archives and build files
+stay untouched. The original instruction transfer, loop cost and phi handling
+are retained, but the next-use tables store only live-in/out names. The
+sparse tables have a 64 MiB limit. The real IR3 liveness bitsets are
+limited to 112 MiB at each allocation before and after spilling. The NIR
+block/definition estimate has separate pre/post limits of 224/192 Mi pairs
+only for this backend. Large fragment programs avoid speculative clones
+and aggressive uniform hoisting, use one wave size, and keep AIR half types.
+
+- A680 has four SPs with 8192 fibers each. Private memory is a checked,
+  read/write leased BO, rounded to a power of two from 512 to 4096 B/item,
+  no more than 128 MiB per BO and 192 MiB retained per device. Program the
+  per-SP size, not the BO size, into both the size and stack-offset registers.
+- Validate all shader bytes; SP instruction size is the full length while
+  CP_LOAD_STATE6 preloads at most 64 blocks. Cap at 8192 blocks/program.
+  The combined VS+FS constant file is limited to 512 aligned vec4s.
+- `test-quartz.py` compiles the build host's installed QuartzCore library,
+  not the board's. `spx-window BUNDLE --quartz-half` uses the SPX library in
+  a private process with fc_generic=1, other constants zero and native half
+  types. `--quartz` is a widening comparison, **not** the production mode.
+  The separate real `--ca` and `--ca-texture` cases select more complex
+  pipeline variants than the synthetic choice of constants. These use the
+  CPU/footprint watchdog and the same rendering queue as the candidate.
+- A pre-fix SPX bundle compiled the real 451200 B, 3525-block fragment
+  variant (48 registers, 1536 B private, 412 vec4s). The non-textured
+  CARenderer completed eight exact frames and normal teardown. The stress
+  test `IR3_SHADER_DEBUG=spillall` with `--layers` exercised VS scratch on
+  hardware; this variable must **not** be set for ordinary tests.
+- The following textured trial linked the generic PSO (including 3D LUT
+  bindings), submitted 3 draws and failed the first frame at fence 6274.
+  GPU recovery recorded one hang and one recovery, no replay. Do not count
+  command-buffer completion as success. The observed RBBM status 0xc10005
+  included VPC_BUSY. A host reproducer showed the PC PSIZE bit missing
+  despite a VPC point-size export, and stale VFD attributes after switching
+  to vertex-ID processing. The packet changes now agree on PSIZE and reset
+  the per-pipeline fetch state; a new clean-boot board test is required
+  to establish causality or claim a fix. Revalidate the whole benchmark,
+  scratch stress, both CA modes, desktop and GPU health on the exact build.
+
+No desktop release: a client-owned Metal texture passed to AppKit is not
+an exclusively native WindowServer. No system marker, firmware changes
+or desktop qualification report are produced by the tests.

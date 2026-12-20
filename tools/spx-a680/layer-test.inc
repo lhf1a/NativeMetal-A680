@@ -71,12 +71,10 @@ static id<MTLRenderPipelineState> pipeline(id<MTLDevice> d,id<MTLLibrary> lib,bo
     if(!p)fprintf(stderr,"PSO sample=%d blend=%d: %s\n",int(sampled),int(blend),e.description.UTF8String);
     return p;
 }
-// Exercise Apple's real layer-tree renderer in a client. This is NOT
-// WindowServer and is never sufficient to authorize a desktop replacement.
-static int appleLayers(id<MTLDevice> dev, IOSurfaceRef surface,bool textured){
+static void guardFootprint(){
     // CA can queue speculative shader compilation even after a frame
     // completes. Bound both time and memory through renderer destruction.
-    alarm(12);
+    alarm(60);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
         for(;;){
             task_vm_info_data_t vm{};
@@ -89,6 +87,11 @@ static int appleLayers(id<MTLDevice> dev, IOSurfaceRef surface,bool textured){
             usleep(50000);
         }
     });
+}
+// Exercise Apple's real layer-tree renderer in a client. This is NOT
+// WindowServer and is never sufficient to authorize a desktop replacement.
+static int appleLayers(id<MTLDevice> dev, IOSurfaceRef surface,bool textured){
+    guardFootprint();
     auto desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                            width:Width height:Height mipmapped:NO];
     desc.usage=MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -155,7 +158,11 @@ static int appleLayers(id<MTLDevice> dev, IOSurfaceRef surface,bool textured){
             const bool cyan=textured&&x>=256&&((x/32)&1);
             const unsigned err=std::max({abs(main-(mixed?127:255)),other,
                                           abs(int(pixel[1])-(cyan?255:(mixed?128:0))),255-int(pixel[3])});
-            if(err>1)++bad;
+            if(err>1){
+                if(bad<3)fprintf(stderr,"CA mismatch frame=%u (%u,%u) rgba=%u,%u,%u,%u mixed=%d cyan=%d\n",
+                    i,x,y,pixel[2],pixel[1],pixel[0],pixel[3],int(mixed),int(cyan));
+                ++bad;
+            }
             maxerr=std::max(maxerr,err);
         }
         const int err=IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,nullptr);

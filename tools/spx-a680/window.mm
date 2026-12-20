@@ -193,6 +193,8 @@ static int render(io_service_t svc, SurfacePass pass, bool compressed,
 
 #include "metal-draw.inc"
 #include "layer-test.inc"
+#define NM_QUARTZ_CLIENT 1
+#include "test-quartz.cpp"
 
 int main(int argc,char **argv){
     @autoreleasepool {
@@ -235,7 +237,10 @@ int main(int argc,char **argv){
         io_service_t svc=accelerator();
         if(!svc) return 68;
         int rc=64;
-        if(!strcmp(argv[2],"--device")){
+        if(!strcmp(argv[2],"--quartz")||!strcmp(argv[2],"--quartz-half")){
+            layers::guardFootprint();
+            rc=spxQuartz(h,!strcmp(argv[2],"--quartz-half"));
+        }else if(!strcmp(argv[2],"--device")){
             NmV2Device *device=nullptr;
             const int32_t result=open(svc,&device);
             printf("nm_v2_device_create=%d device=%s\n",result,device?"present":"null");

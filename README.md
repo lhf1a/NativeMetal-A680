@@ -11,8 +11,11 @@ GPU 写入与跨行复制，以及固定的 `scale_and_offset` 计算着色器�
 UBWC 3 私有目标解压到 IOSurface，以及跨进程将同一 IOSurface 交给可见窗口均已实测。
 在同一基线上已通过 `nm_v2_device_create`、真实 Metal 库和 PSO 创建、标准
 `MTLRenderCommandEncoder` 的单次三角形绘制，以及线性 BGRA8 IOSurface 读回与窗口显示。
-本轮扩展了基于反射的 Gen6 SYSMEM 多绘制、独立 RGB/Alpha 混合、纹理采样、
+已扩展基于反射的 Gen6 SYSMEM 多绘制、独立 RGB/Alpha 混合、纹理采样、
 索引与多通道绘制。实机显式加载候选驱动，通过了仓库所带 `nm-gpubench` 的七项测试。
+新版使用有上限的稀疏 IR3 溢出分配、Gen6 私有暂存和分段预载，已经在实机编译出
+3,525 块的 QuartzCore 通用片元着色器。非纹理 CARenderer 已通过，但纹理场景曾在
+fence 6274 触发 GPU 自动恢复。后续 PC/VPC 及 VFD 状态修正必须重新验收。
 **不是桌面替换版**。该结果仅覆盖测试场景；尚未通过纯原生 WindowServer 接管验收。
 禁止把 A680 当 A740 或加入 Turnip 回退路径。
 
