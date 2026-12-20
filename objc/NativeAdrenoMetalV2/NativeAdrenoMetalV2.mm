@@ -151,6 +151,9 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#ifdef NM_SPX_GEN6
+#include "../../cpp/pm4-a680/descriptor.hpp"
+#endif
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -498,6 +501,9 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
 #define NM_V2_HAS_AIR_COMPILER 1
 #include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+#ifdef NM_SPX_GEN6
+extern "C" bool nm_spx_validate_stages(const NmAirCompiledShader *,const NmAirCompiledShader *);
+#endif
 #if __has_include("../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h")
 #define NM_V2_HAS_AIR_CACHE 1
 #include "../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h"
@@ -1229,6 +1235,9 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
 // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
 // blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
 static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
+#ifdef NM_SPX_GEN6
+    if (chipId == 0x06080001u) return NO; // UBWC4 is not a Gen6 layout
+#endif
     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
     if (e != nullptr && e[0] != '\0') {
         return (strcmp(e, "0") == 0) ? YES : NO;
@@ -1247,6 +1256,11 @@ static inline uint32_t nm_v2_air_compile_flags(uint32_t chipId,
                                                id<MTLDevice> airDev,
                                                BOOL isFragment,
                                                uint32_t rasterSampleCount) {
+#if defined(NM_SPX_GEN6)
+    if (chipId == NM_AIR_CHIP_ADRENO_680_1) {
+        return NM_AIR_FLAG_BINDLESS | (isFragment ? NM_AIR_FLAG_FS_DESC_SET_1 : 0u);
+    }
+#endif
     uint32_t flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
     const BOOL singleSampleMode = nm_v2_single_sample_enabled(chipId);
     if (singleSampleMode) {
@@ -36063,7 +36077,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                       nullptr, YES, declUboSz)
                             : (isUbo
                                 ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+#ifdef NM_SPX_GEN6
+                                : nm_spx_gen6_buffer(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
+                        if (getenv("NM_SPX_TRACE_BATCH")) {
+                            const auto *packed = slotPtr(NM_A740_SLOT_BUFFER_BASE + slot);
+                            fprintf(stderr,"SPX VS set=%u slot=%u is_ubo=%d size=%llu format=%x count=%u\n",
+                                    bindlessSlot,slot,int(isUbo),(unsigned long long)sz,
+                                    (packed[0]>>22)&255u,packed[1]);
+                        }
+#else
                                 : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
+#endif
                         if (pst != NM_EMIT_OK) {
                             [self _recordError:NM_V2_ERR_INVALID_ARG
                                        message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
@@ -38463,6 +38487,9 @@ static inline Class nm_v2_device_superclass(void) {
 
 - (NSString *)name {
     NMV2DeviceState *st = nm_v2_state(self);
+#ifdef NM_SPX_GEN6
+    if (st && st->_devInfo.chip_id == 0x06080001u) return @"Qualcomm Adreno 680.1 (NativeMetal V2)";
+#endif
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
         : @"Qualcomm Adreno 740 (NativeMetal V2)";
@@ -38511,6 +38538,9 @@ static inline Class nm_v2_device_superclass(void) {
 - (uint64_t)featureProfile { return 10002; }
 - (NSString *)productName {
     NMV2DeviceState *st = nm_v2_state(self);
+#ifdef NM_SPX_GEN6
+    if (st && st->_devInfo.chip_id == 0x06080001u) return @"Qualcomm Adreno 680.1";
+#endif
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750"
         : @"Qualcomm Adreno 740";
@@ -38538,6 +38568,9 @@ static inline Class nm_v2_device_superclass(void) {
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
     NMV2DeviceState *st = nm_v2_state(self);
+#ifdef NM_SPX_GEN6
+    if (st && st->_devInfo.chip_id == 0x06080001u) return @"Adreno680.1";
+#endif
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
@@ -45331,6 +45364,26 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
         (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
         (openGLModeEnabled ? (1ULL << 39) : 0ULL);
+#ifdef NM_SPX_GEN6
+    if (st->_devInfo.chip_id == NM_AIR_CHIP_ADRENO_680_1) {
+        const auto color = descriptor.colorAttachments[0];
+        if (sampleCount!=1 || reqSampleCount!=1 || logicOpEnabled || openGLModeEnabled ||
+            descriptor.depthAttachmentPixelFormat!=MTLPixelFormatInvalid ||
+            descriptor.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid ||
+            color.pixelFormat!=MTLPixelFormatBGRA8Unorm || color.blendingEnabled ||
+            color.writeMask!=MTLColorWriteMaskAll || !vsFn->_hasAirCompiled || !fsFn->_hasAirCompiled ||
+            !nm_spx_validate_stages(&vsFn->_airCompiled,&fsFn->_airCompiled)) {
+            if(error)*error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported A680 SYSMEM pipeline");
+            return nil;
+        }
+        for(NSUInteger idx=1;idx<8;++idx) {
+            if(descriptor.colorAttachments[idx].pixelFormat!=MTLPixelFormatInvalid) {
+                if(error)*error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Gen6 requires one color attachment");
+                return nil;
+            }
+        }
+    }
+#endif
     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,

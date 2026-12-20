@@ -1183,6 +1183,10 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 
 } // namespace
 
+#ifdef NM_SPX_GEN6
+NmEmitStatus emit_gen6(const uint8_t *, const NmCommandBatchHeader &, const IbLimits &, SegmentedBatch &);
+#endif
+
 static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation, const IbLimits &limits,
                                             int verify_checksum, SegmentedBatch &out) {
@@ -1194,6 +1198,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
     NmCommandBatchHeader hdr{};
     std::memcpy(&hdr, batch_bytes, sizeof(hdr));
+#ifdef NM_SPX_GEN6
+    // A validated wire batch is the last common point. No A7xx restore,
+    // GMEM, precompiled SDS or default-chip substitution is allowed here.
+    if (limits.chip_id != 0x06080001u) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    return emit_gen6(batch_bytes, hdr, limits, out);
+#endif
+
 
     // Zero-copy aligned span view into validated `batch_bytes` (falls back to vector copy only if unaligned).
     auto make_aligned_view = []<typename T>(const uint8_t *base, uint32_t offset, uint32_t count,

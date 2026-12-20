@@ -14,6 +14,7 @@ default = []
 # IOKit + in-process PM4 emission, so `tools/run_objc_tests.py` can drive the ObjC++ runtime
 # on a host Mac without the Adreno kernel extension.
 host-mock = []
+spx-a680 = ["backend-xnu-adreno/spx-a680", "metal-plan/spx-a680-key"]
 
 [dependencies]
 native-metal-schema = { path = "../../schema/rust" }

@@ -1775,7 +1775,9 @@ impl PipelineCacheKeyInput {
     /// Computes deterministic 128-bit digest across all 10 required dimensions.
     /// Contract 7: missing linked functions ALWAYS error — never silently stubbed!
     pub fn compute_digest(&self) -> Result<PipelineCacheDigest, PipelineKeyError> {
-        if !is_supported_adreno_chip(self.chip_id) {
+        // A cache namespace is not permission to submit to the A7xx emitter.
+        let spx_key = cfg!(feature = "spx-a680-key") && self.chip_id == 0x0608_0001;
+        if !spx_key && !is_supported_adreno_chip(self.chip_id) {
             return Err(PipelineKeyError::WrongChipId(self.chip_id));
         }
         if self.compiler_rev.is_empty() {

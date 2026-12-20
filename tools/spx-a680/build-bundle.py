@@ -11,9 +11,36 @@ import plistlib
 import shutil
 import subprocess as sp
 import tempfile
+import tomllib
 
 from audit import check
 from build import ABI, LIBS, ROOT, TRIPLE, HERE
+
+def stage_std_inputs(home):
+    """Read only lock-selected std inputs from the host. Cargo writes under NFS."""
+    rust=Path(sp.check_output(['rustc','--print','sysroot'],text=True).strip())
+    locked=rust/'lib/rustlib/src/rust/library/Cargo.lock'
+    name='index.crates.io-1949cf8c6b5b557f'
+    reg=Path.home()/'.cargo/registry'
+    def stage(rel,checksum=None):
+        src=reg/rel
+        if not src.is_file():
+            return # cargo --offline fails if the selected target needs this crate
+        data=src.read_bytes()
+        if checksum and hashlib.sha256(data).hexdigest()!=checksum:
+            raise RuntimeError('unexpected rust-src input: '+str(rel))
+        dst=home/'registry'/rel
+        dst.parent.mkdir(parents=True,exist_ok=True)
+        dst.write_bytes(data)
+    index=Path('index')/name
+    stage(index/'config.json')
+    for pkg in tomllib.loads(locked.read_text())['package']:
+        if not pkg.get('source','').startswith('registry+'):
+            continue
+        n=pkg['name']
+        sub=(str(len(n)) if len(n)<3 else '3/'+n[0] if len(n)==3 else n[:2]+'/'+n[2:4])
+        stage(index/'.cache'/sub/n)
+        stage(Path('cache')/name/(n+'-'+pkg['version']+'.crate'),pkg['checksum'])
 
 def main():
     ws = Path(os.environ['WS']).resolve()
@@ -34,8 +61,8 @@ def main():
     shim = ROOT/'cpp/compiler-shim'
     air = ROOT/'cpp/air-to-nir'
     objc = ROOT/'objc/NativeAdrenoMetalV2'
-    base = ['clang++','-target','arm64-apple-macos27.0','-mbranch-protection=none','-isysroot',sdk]
-    flags = ['-std=c++20','-O2','-DNDEBUG','-g0','-fPIC','-fno-exceptions','-fno-rtti',
+    base = ['clang++','-target','arm64-apple-macos27.0','-mcpu=cortex-a76','-mbranch-protection=none','-isysroot',sdk]
+    flags = ['-DNM_SPX_GEN6=1','-std=c++20','-O2','-DNDEBUG','-g0','-fPIC','-fno-exceptions','-fno-rtti',
              '-fvisibility-inlines-hidden','-include',HERE/'arm64_only.h','-I',ROOT/'schema/include',
              '-I',pm4/'include','-I',pm4/'third_party/mesa-registers/generated',
              '-I',pm4/'third_party/mesa-registers','-I',air/'include','-I',air/'src',
@@ -50,14 +77,18 @@ def main():
         env=dict(os.environ,TMPDIR=tmp,COPYFILE_DISABLE='1',CLANG_MODULE_CACHE_PATH=str(w/'modules'),CARGO_HOME=str(w/'cargo'),
                  CARGO_TARGET_DIR=str(w/'target'),CARGO_NET_OFFLINE='true',CARGO_INCREMENTAL='0',
                  CARGO_PROFILE_RELEASE_LTO='false',CARGO_PROFILE_RELEASE_PANIC='abort',
-                 MACOSX_DEPLOYMENT_TARGET='27.0',SDKROOT=sdk,RUSTFLAGS='-C target-cpu=generic')
+                 MACOSX_DEPLOYMENT_TARGET='27.0',SDKROOT=sdk,RUSTFLAGS='-C target-cpu=cortex-a76')
         for key in ('RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','CARGO_ENCODED_RUSTFLAGS'):
             env.pop(key,None)
         def run(args):
             return sp.run(list(map(str,args)),cwd=ROOT,env=env,check=True)
         def build_rust():
-            run(['cargo','build','--offline','--locked','--release','--target',TRIPLE,
-                 '-p','native-metal-v2-ffi','--features','backend-xnu-adreno/spx-a680'])
+            stage_std_inputs(w/'cargo')
+            # Same plain-ARM64 std rebuild as the working §33 port: the
+            # precompiled Apple Rust std includes RCpc2 atomics on this host.
+            env2=dict(env,RUSTC_BOOTSTRAP='1',CARGO_PROFILE_RELEASE_CODEGEN_UNITS='8')
+            sp.run(['cargo','build','-Z','build-std=std,panic_abort','--offline','--locked','--release','--target',TRIPLE,
+                 '-p','native-metal-v2-ffi','--features','native-metal-v2-ffi/spx-a680'],cwd=ROOT,env=env2,check=True)
             return w/'target'/TRIPLE/'release/libnative_metal_v2_ffi.a'
         def compile_one(f):
             out=w/(f.name+'.o')
@@ -66,7 +97,7 @@ def main():
                     if f.suffix=='.mm' else (cflags if f.parent!=pm4/'src' else []))
             run([*base,*flags,*extra,'-c',f,'-o',out])
             return out
-        sources=[objc/'NativeAdrenoMetalV2.mm']
+        sources=[objc/'NativeAdrenoMetalV2.mm', ROOT/'cpp/pm4-a680/sysmem.cpp']
         for source in (pm4,air,shim):
             sources.extend(sorted((source/'src').glob('*.cpp')))
         with concurrent.futures.ThreadPoolExecutor(5) as pool:
@@ -78,7 +109,7 @@ def main():
         exe=c/'MacOS/NativeAdrenoMetal'
         exe.parent.mkdir(parents=True)
         (c/'Resources').mkdir()
-        run([*base,'-bundle','-Wl,-u,_nm_spx_surface_pass',*objects,archive,*libs,'-Wl,-dead_strip','-lobjc','-lz','-liconv',
+        run([*base,'-bundle','-Wl,-u,_nm_spx_surface_pass','-Wl,-u,_nm_v2_spx_triangle',*objects,archive,*libs,'-Wl,-dead_strip','-lobjc','-lz','-liconv',
              '-F',sdk+'/System/Library/PrivateFrameworks','-framework','Foundation','-framework','QuartzCore',
              '-framework','IOKit','-framework','IOSurface','-framework','IOGPU','-framework','Metal',
              '-framework','Security','-framework','CoreFoundation','-o',exe])
@@ -95,7 +126,7 @@ def main():
         if int.from_bytes(exe.read_bytes()[12:16],'little')!=8:
             raise RuntimeError('not MH_BUNDLE')
         symbols=sp.check_output(['llvm-nm','-g',exe],text=True,env=env)
-        for symbol in ['_nm_spx_surface_pass','_OBJC_CLASS_$_NativeAdrenoMetalDevice','_OBJC_CLASS_$_IOGPUMetalDevice',
+        for symbol in ['_nm_v2_spx_triangle','_nm_spx_surface_pass','_OBJC_CLASS_$_NativeAdrenoMetalDevice','_OBJC_CLASS_$_IOGPUMetalDevice',
                        '_nm_v2_device_create','_nm_air_compile','_nm_pm4_a740_emit_batch_inprocess_borrowed']:
             if symbol not in symbols.split():
                 raise RuntimeError('missing: '+symbol)
@@ -113,9 +144,14 @@ def main():
         check(exe)
         print('MH_BUNDLE ARM64',exe.stat().st_size,hashlib.sha256(exe.read_bytes()).hexdigest())
         print('Link audit only. No A680 render qualification. No firmware update.')
+        fixture=ws/'unixnu-ws/build/adreno-metal-bridge/runtime_examples.air'
+        if hashlib.sha256(fixture.read_bytes()).hexdigest()!='bbe37dc22a4d976288d72bc230c36145118fa8193d9e4f8f7a045b3e62755914':
+            raise RuntimeError('unexpected runtime_examples.air input')
         client=w/'spx-window'
         run([*base,*flags,'-fobjc-arc','-fno-objc-exceptions','-fno-objc-msgsend-selector-stubs',
-             HERE/'window.mm','-framework','AppKit','-framework','IOKit','-framework','IOSurface',
+             '-I',air/'tests',HERE/'window.mm',air/'src/mtlb_parser.cpp',
+             '-Xlinker','-sectcreate','-Xlinker','__TEXT','-Xlinker','__spx_air','-Xlinker',fixture,
+             '-framework','AppKit','-framework','Metal','-framework','IOKit','-framework','IOSurface',
              '-framework','QuartzCore','-framework','Foundation','-o',client])
         check(client)
         run(['codesign','--verify','--strict',client])

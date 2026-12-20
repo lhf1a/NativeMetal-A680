@@ -7,3 +7,6 @@ description = "Pure platform-agnostic Metal execution planner for Adreno 740 (ze
 
 [dependencies]
 native-metal-schema = { path = "../../schema/rust" }
+
+[features]
+spx-a680-key = []

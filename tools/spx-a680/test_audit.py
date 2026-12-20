@@ -33,6 +33,12 @@ class Arm64Policy(unittest.TestCase):
             with self.subTest(word=word), self.assertRaises(RuntimeError):
                 self.check_fixture(metadata=word)
 
+    def test_a76_atomic_baseline(self):
+        for op in ("ldapur", "ldapurb", "ldapursw", "stlur", "stlurb", "stlurh"):
+            with self.subTest(op=op), self.assertRaisesRegex(RuntimeError, "RCpc2"):
+                self.check_fixture(mnemonic=op)
+        self.check_fixture(mnemonic="ldapr")
+
     def test_instruction(self):
         for op in ("pacibsp", "autiasp", "xpaclri", "braa", "blrab", "retab", "ldraa"):
             with self.subTest(op=op), self.assertRaises(RuntimeError):

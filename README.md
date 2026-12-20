@@ -9,8 +9,10 @@ not arm64e post-processing.** [Build, tests and current limits](tools/spx-a680/R
 GPU 写入与跨行复制，以及固定的 `scale_and_offset` 计算着色器。详见上方构建说明。
 纯原生 `NativeAdrenoMetal.bundle` 诊断构建现已在 A680.1 上加载。A6xx 二维色带绘制、
 UBWC 3 私有目标解压到 IOSurface，以及跨进程将同一 IOSurface 交给可见窗口均已实测。
-**不是桌面替换版**：`nm_v2_device_create=-2`。A6xx 通用绘制和 PSO 未就绪；
-不允许调用 A7xx 发射器替代，也不允许链接 Turnip 兜底。
+在同一基线上已通过 `nm_v2_device_create`、真实 Metal 库和 PSO 创建、标准
+`MTLRenderCommandEncoder` 的单次三角形绘制，以及线性 BGRA8 IOSurface 读回与窗口显示。
+**不是桌面替换版**。A680 目前只接受受检着色器和受限状态组合，未完成通用多次绘制、
+纹理采样、混合及纯原生系统合成器验收。禁止把 A680 当 A740 或加入 Turnip 回退路径。
 
 ## Upstream project
 

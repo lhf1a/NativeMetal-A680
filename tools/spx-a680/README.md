@@ -1,9 +1,9 @@
 # Surface Pro X SQ2 — NativeMetal ARM64 bring-up
 
 This is a **user-mode driver prototype**, not a replacement for the installed Metal plugin.
-The build outputs are diagnostic only, never a boot image. The normal Metal device path
-still accepts only supported A7xx devices. Nothing registers an A680 MTLDevice or sends
-the upstream A740 render IBs to a different generation.
+The build outputs are diagnostic only, never a boot image. The SPX-specific build uses checked Gen6 device creation and an independent
+SYSMEM emitter. The general A7xx chip allowlist remains unchanged. There is
+no system-wide registration by the diagnostic client.
 
 ## Architecture
 
@@ -124,11 +124,11 @@ libraries, PM4 and AIR translation units directly for plain arm64. No PAC
 conversion, host mock or Vulkan runtime. The 4 KiB signed diagnostic MH_BUNDLE
 and small window client belong only in the empty `next` slot.
 
-Hardware evidence on §33, 26C5035r (2026-12-20):
+Historical surface checkpoint (4dbafcf, §33, 26C5035r):
 
 * `spx-window BUNDLE --device` invokes the actual V2 backend constructor.
-  It returned -2/null (client status 78). This is a hard release blocker:
-  the default backend is A7xx only, not a portable A6xx command emitter.
+  It previously returned -2/null (client status 78) because the default
+  backend only opened A7xx. That failure is resolved in the SPX build below.
 * `--linear` and `--ubwc` use a separate test entry in the same loaded image.
   An A6xx 2D pass clears four bands. The second case uses a private, single
   mip UBWC 3 image and resolves to a linear, locked BGRA8 IOSurface.
@@ -142,10 +142,47 @@ Hardware evidence on §33, 26C5035r (2026-12-20):
   compositor or a general render pipeline. AppKit still uses the installed
   system graphics stack. Neither the legacy dylib nor a second renderer is
   linked into the new plugin.
-* Next: implement the A680 render pipeline state and guarded VS/FS SYSMEM
-  draw/restore path, then route the actual Metal frontend and validate
-  IOSurface ownership/retirement under compositor load. Do not add A680
-  to the A7xx allowlist, bypass the device gate, or publish test artifacts.
+## A680.1 V2 SYSMEM and Metal API checkpoint
+
+Use the NFS Mac host with the §33 plain arm64 baseline. Rust must include
+`rust-src` and the local sparse registry inputs for its locked std dependencies.
+The build copies only the necessary cached inputs into its temporary NFS
+directory and runs Cargo offline. Both Clang and Rust (including std) target
+Cortex-A76. The unmodified Apple Rust std contained unsupported RCpc2 atomics.
+The gate rejects LDAPUR/STLUR variants as well as PAC and authenticated metadata.
+
+The `native-metal-v2-ffi/spx-a680` feature opens a real A680 ABI-v2 queue after
+profile validation. A single 4 KiB completion page lives as long as the device.
+A7xx SDS and binning PSOs are not used. The SPX branch selects Gen6 before
+any A7xx restore/PM4 commands. The initial implementation accepts one validated
+256×128 linear BGRA8Unorm target (load/store), one triangle list with three
+vertices, the inspected `colored_vertex`/`colored_fragment` AIR pair, and no
+depth, MSAA or blending. The PSO uses the AIR linker's VPC output mapping.
+A680 uses R32_UINT vertex descriptors: 6 position components and 12 color
+components; the A7xx 16-bit descriptor produced a completed but blank frame.
+
+Run the SHA-verified test client against the candidate bundle from an isolated
+temporary directory, as the console user. The application-only publish opt-in
+does not write a marker to the system. Never install this client or its AIR input.
+
+- `--device`: actual V2 device, chip ID, coherent memory, aperture and generation.
+- `--triangle`: guarded PSO/IB reference path using the exact Gen6 backend and
+  private SYSMEM target. Checks two guard pages and the command-completion stamp.
+- `--metal`, `--metal-alt`: instantiate the plugin principal class, compile
+  a Metal library and graphics PSO, bind two buffers, submit a draw through the
+  standard command queue and render encoder into the imported IOSurface. Verify
+  all pixels independently before handing the same surface to a display child.
+  The reference and standard paths use separate entry points. No CPU triangle.
+  Alternate inputs yielded 9,216 green and 4,096 red pixels respectively;
+  boundaries allow either valid rasterization convention.
+- `--linear` and `--ubwc`: previous 2D surface regression tests.
+
+The isolated Metal render process reported no legacy driver images. The
+separate AppKit client and the existing WindowServer still use the installed
+desktop driver. This does NOT establish compositor replacement. Do not promote
+the image: unsupported PSOs, blended/textured layers, multi-draw passes and
+native-only desktop composition remain release blockers. No device activation
+is implied by the structural bundle checks or by visible client windows.
 
 Upstream: [NativeMetal](https://github.com/UniXNU/NativeMetal) and the
 [UniXNU GPU porting guide](https://unixnu.com/porting/gpu). This fork is independent;

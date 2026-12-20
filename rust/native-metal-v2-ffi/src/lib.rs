@@ -611,6 +611,9 @@ const MAX_POOLED_WIRE_BUFS: usize = 4;
 const MAX_POOLED_WIRE_BUF_CAP: usize = 8 * 1024 * 1024;
 /// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
 const PENDING_DESTROYS_HIGH_WATER: usize = 256;
+#[cfg(all(feature = "spx-a680", target_os = "macos", target_arch = "aarch64", not(test), not(feature = "host-mock")))]
+const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING;
+#[cfg(not(all(feature = "spx-a680", target_os = "macos", target_arch = "aarch64", not(test), not(feature = "host-mock"))))]
 const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
     | native_metal_schema::batch_flags::ALLOW_UBWC;
@@ -1246,6 +1249,8 @@ pub struct NmV2CachedRenderPipeline {
 }
 
 pub struct NmV2Device {
+    #[cfg(all(feature = "spx-a680", target_os = "macos", target_arch = "aarch64", not(test), not(feature = "host-mock")))]
+    spx_flush_va: u64,
     device_id: u64,
     chip_id: u32,
     next_batch_id: AtomicU64,
@@ -1756,7 +1761,15 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         ..BatchPools::default()
     }));
     let retired_fence = Arc::new(AtomicU64::new(0));
+    #[cfg(all(feature = "spx-a680", target_os = "macos", target_arch = "aarch64", not(test), not(feature = "host-mock")))]
+    let (backend, spx_flush_va) = {
+        let mut b = backend;
+        let Ok(va) = spx_draw::allocate_flush_page(&mut b) else { return core::ptr::null_mut(); };
+        (b, va)
+    };
     let dev = Box::new(NmV2Device {
+        #[cfg(all(feature = "spx-a680", target_os = "macos", target_arch = "aarch64", not(test), not(feature = "host-mock")))]
+        spx_flush_va,
         device_id,
         chip_id,
         next_batch_id: AtomicU64::new(1),
@@ -1878,12 +1891,24 @@ pub extern "C" fn nm_v2_device_create(
             }
         };
 
-        let backend = match XnuAdrenoBackend::new(transport, 1) {
+        // The SPX bundle has its own ABI/geometry validation and Gen6 emitter.
+        // Never mark an A680 as an A740 or fall back to an A7xx submission.
+        #[cfg(all(feature = "spx-a680", target_os = "macos", not(test), not(feature = "host-mock")))]
+        let opened = XnuAdrenoBackend::open_a680(transport, 1);
+        #[cfg(not(all(feature = "spx-a680", target_os = "macos", not(test), not(feature = "host-mock"))))]
+        let opened = XnuAdrenoBackend::new(transport, 1);
+        let backend = match opened {
             Ok(b) => b,
-            Err(_) => return NM_V2_ERR_BACKEND,
+            Err(e) => {
+                #[cfg(feature = "spx-a680")]
+                eprintln!("NativeMetal: open: {e:?}");
+                let _ = e;
+                return NM_V2_ERR_BACKEND;
+            }
         };
         unsafe {
             *out_dev = device_create_with_backend(backend);
+            if (*out_dev).is_null() { return NM_V2_ERR_BACKEND; }
         }
         NM_V2_OK
     })
@@ -4692,6 +4717,11 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
             Err(rc) => return rc,
         };
         let d = unsafe { &*dev };
+        #[cfg(feature = "spx-a680")]
+        if d.chip_id == backend_xnu_adreno::spx_a680::SQ2_CHIP {
+            // A7xx state objects, GMEM/SDS and VSC are incompatible with Gen6.
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         let Ok(g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
@@ -4781,6 +4811,11 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
             Err(rc) => return rc,
         };
         let d = unsafe { &*dev };
+        #[cfg(feature = "spx-a680")]
+        if d.chip_id == backend_xnu_adreno::spx_a680::SQ2_CHIP {
+            // A7xx state objects, GMEM/SDS and VSC are incompatible with Gen6.
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         let Ok(g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
@@ -7515,6 +7550,11 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
             Vec::new()
         };
         let key = PipelineCacheKeyInput {
+            #[cfg(feature = "spx-a680")]
+            chip_id: if driver_feature_bits as u32 == backend_xnu_adreno::spx_a680::SQ2_CHIP {
+                backend_xnu_adreno::spx_a680::SQ2_CHIP
+            } else { ADRENO740_CHIP_ID },
+            #[cfg(not(feature = "spx-a680"))]
             chip_id: ADRENO740_CHIP_ID,
             compiler_rev: rev_str.to_string(),
             shader_abi,
@@ -10501,9 +10541,7 @@ fn batch_commit_impl(
             next_id,
             BackendKind::XnuAdreno,
             0,
-            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
-                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
-                | native_metal_schema::batch_flags::ALLOW_UBWC,
+            XNU_BATCH_FLAGS,
         );
         replacement.set_ib_limits(
             DESKTOP_MAX_DWORDS_PER_IB,
@@ -11566,6 +11604,10 @@ fn batch_commit_impl(
             } else {
                 core::ptr::null_mut()
             };
+            // Gen6 has no hardware LRZ path here. Carry its dedicated, resident
+            // CCU completion page in the same scratch ABI instead of a depth BO.
+            #[cfg(all(feature = "spx-a680", target_os = "macos", target_arch = "aarch64", not(test), not(feature = "host-mock")))]
+            let (lrz_scratch_va, lrz_scratch_bytes, enable_ib2) = (d.spx_flush_va, 4096u32, enable_ib2 && d.chip_id != backend_xnu_adreno::spx_a680::SQ2_CHIP);
             let cfg = NmPm4EmitConfig {
                 max_dwords_per_ib: DESKTOP_MAX_DWORDS_PER_IB,
                 max_bo_refs_per_ib: DESKTOP_MAX_BO_REFS_PER_IB,
@@ -20890,3 +20932,7 @@ fn nm_prof_ctrs_geom() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("NATIVE_METAL_PROFILE_CTRS").as_deref(), Ok("3")))
 }
+
+
+#[cfg(all(feature = "spx-a680", target_os = "macos", target_arch = "aarch64", not(test), not(feature = "host-mock")))]
+mod spx_draw;

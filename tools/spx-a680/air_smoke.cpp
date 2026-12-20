@@ -28,6 +28,7 @@ int main(int argc, char **argv) {
  if(!nm_air_compiler_has_mesa_backend(c))return 3;
  struct Ex {const char *file,*name;uint8_t stage;};
  Ex set[]={{"runtime_examples","colored_vertex",0},{"runtime_examples","colored_fragment",1},{"runtime_examples","sampled_fragment",1},{"runtime_examples","scale_and_offset",2},{"scanout_convert","scanout_convert",2},{"scanout_convert","scanout_opaque",2}};
+ NmAirCompiledShader vs{};
  unsigned good=0, mask=0;
  for(const auto &x:set) {
 #ifdef NM_SPX_EMBED_AIR
@@ -95,6 +96,29 @@ int main(int argc, char **argv) {
    ++good;
    mask|=1u<<x.stage;
   }
+#ifdef NM_SPX_EMBED_AIR
+  if(st==NM_AIR_OK && !std::strncmp(x.name,"colored_",8)) {
+   printf("stage=%u full=%u half=%u branch=%u flags=%x const=%u blocks=%u pvt=%u attr=%u varying=%u total=%u sys=%u pre=%u imm=%u m0=%u mask=%u vert=%u inst=%u pos=%u ij0=%u sysregs=%u\n",
+          r.stage,r.full_reg_footprint,r.half_reg_footprint,r.branchstack,r.flags,r.constlen_vec4s,
+          r.instrlen_blocks,r.pvtmem_size_bytes,r.attr_in,r.varying_in,r.total_in,r.sysval_in,
+          r.num_sampler_prefetch,r.imm_word_count,r.fs_mrt_regid[0],r.fs_mrt_written_mask,
+          r.vs_vertex_id_regid,r.vs_instance_id_regid,r.vs_pos_regid,r.fs_ij_regid[0],r.fs_sysval_regs_count);
+   for(unsigned i=0;i<r.binding_count;i++) {
+    const auto &b=r.bindings[i];
+    printf("binding index=%u slot=%u set=%u kind=%u access=%u type=%u\n",
+           b.metal_index,b.desc_slot,b.desc_set,b.kind,b.access,b.type_size);
+   }
+   if(std::getenv("NM_SPX_DUMP_GFX") && sh.disasm_utf8) printf("%.*s\n",int(sh.disasm_bytes),sh.disasm_utf8);
+   if(x.stage==0){vs=sh;continue;}
+   NmAirVsFsLinkage l{};
+   auto link=nm_air_link_vs_fs(&vs.reflection,&sh.reflection,&l);
+   printf("VPC link=%d stride=%u nonpos=%u pos=%u out=%u out0=%08x dst0=%08x interp=%08x varmask=%x\n",
+          int(link),l.stride_in_vpc,l.num_nonpos_var,l.pos_loc,l.vs_out_count,l.vs_out_reg[0],
+          l.vs_vpc_dst[0],l.vpc_interp_mode[0],l.varmask[0]);
+   nm_air_shader_free(&vs);
+   if(link!=NM_AIR_OK) return 10;
+  }
+#endif
   nm_air_shader_free(&sh);
  }
  nm_air_compiler_destroy(c);

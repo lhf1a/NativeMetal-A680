@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Opt-in Surface Pro X SQ2 backend. This is not an A7xx Metal device.
-//! Only driver-owned linear BOs and a bounded, synchronous A6xx blit are exposed.
+//! Separate, checked A6xx queue for SPX graphics, transfer and compute paths.
 use super::{XnuAdrenoBackend, XnuAdrenoError as Error};
 use crate::abi::{NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, device_flags, params_flags};
 use crate::transport::XnuAdrenoTransport;
@@ -178,13 +178,24 @@ pub struct Readback {
     pub command_dwords: usize,
 }
 
-impl<T: XnuAdrenoTransport> Sq2Blit<T> {
-    pub fn open(transport: T, generation: u64) -> Result<Self, Error> {
+impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+    /// Board-specific construction, never an alias for the A7xx emitter.
+    pub fn open_a680(transport: T, generation: u64) -> Result<Self, Error> {
         if generation == 0 {
             return Err(Error::InvalidArgument("zero generation"));
         }
-        let mut inner = XnuAdrenoBackend::open_checked(transport, generation, check_profile)?;
+        let mut inner = Self::open_checked(transport, generation, check_profile)?;
+        if inner.queue_id() == 0 {
+            return Err(Error::AbiMismatch("missing A680 queue"));
+        }
         inner.set_pm4_ring_enabled(false);
+        Ok(inner)
+    }
+}
+
+impl<T: XnuAdrenoTransport> Sq2Blit<T> {
+    pub fn open(transport: T, generation: u64) -> Result<Self, Error> {
+        let inner = XnuAdrenoBackend::open_a680(transport, generation)?;
         Ok(Self { inner })
     }
 

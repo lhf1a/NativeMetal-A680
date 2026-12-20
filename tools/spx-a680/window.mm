@@ -2,6 +2,9 @@
 // Exercise the signed candidate in an isolated process. No plugin installation,
 // no MTLCreateSystemDefaultDevice and no DPU/scanout or foreign window access.
 #import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+#include <algorithm>
 #import <QuartzCore/QuartzCore.h>
 #import <IOSurface/IOSurface.h>
 #import <IOKit/IOKitLib.h>
@@ -11,6 +14,11 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <initializer_list>
+#include <mach-o/getsect.h>
+#include <mach-o/dyld.h>
+#include <mach-o/ldsyms.h>
+#include "NativeMetalV2FFI.h"
+#include "cleanroom_sibling_mtlb_fixture.hpp"
 #include <mach/mach.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -19,8 +27,9 @@ extern char **environ;
 static char *selfPath;
 
 using SurfacePass = uint64_t (*)(io_service_t, void *, size_t, uint32_t);
-using OpenDevice = int32_t (*)(io_service_t, void **);
-using CloseDevice = void (*)(void *);
+using OpenDevice = decltype(&nm_v2_device_create);
+using Triangle = int32_t (*)(NmV2Device*, void*, size_t, const void*, size_t, uint64_t*);
+using CloseDevice = decltype(&nm_v2_device_destroy);
 constexpr size_t W=256,H=128,Stride=W*4,Bytes=Stride*H;
 
 static io_service_t accelerator() {
@@ -120,7 +129,8 @@ static int displayChild(const char *idstr, bool ubwc) {
     return rc;
 }
 
-static int render(io_service_t svc, SurfacePass pass, bool compressed) {
+static int render(io_service_t svc, SurfacePass pass, bool compressed,
+                  Triangle tri=nullptr, OpenDevice open=nullptr, CloseDevice close=nullptr) {
     NSDictionary *config=@{(id)kIOSurfaceWidth:@(W),(id)kIOSurfaceHeight:@(H),
         (id)kIOSurfaceBytesPerRow:@(Stride),(id)kIOSurfaceBytesPerElement:@4,
         (id)kIOSurfaceAllocSize:@(Bytes),(id)kIOSurfacePixelFormat:@(0x42475241)};
@@ -134,17 +144,41 @@ static int render(io_service_t svc, SurfacePass pass, bool compressed) {
         uint64_t fence=0;
         if (p && !((uintptr_t)p&4095)) {
             memset(p,0xa5,Bytes);
-            fence=pass(svc,p,Bytes,compressed);
+            if(!tri) {
+                fence=pass(svc,p,Bytes,compressed);
+            } else {
+                unsigned long size=0;
+                auto air=getsectiondata(&_mh_execute_header,"__TEXT","__spx_air",&size);
+                NmV2Device *dev=nullptr;
+                if(air && size && size<=30000 && open(svc,&dev)==0 && dev){
+                    const auto blob=nm_test_fixture::build_synthetic_mtlb({
+                        {"colored_vertex",0,air,size,true},{"colored_fragment",1,air,size,true}});
+                    uint64_t f[2]={};
+                    auto status=tri(dev,p,Bytes,blob.data(),blob.size(),f);
+                    printf("nm_v2_spx_triangle=%d draw=%llu copy=%llu\n",status,
+                           (unsigned long long)f[0],(unsigned long long)f[1]);
+                    if(!status && f[0] && f[1]>f[0])fence=f[1];
+                    close(dev);
+                }
+            }
         }
         int unlock=IOSurfaceUnlock(s,0,nullptr);
         printf("mode=%s fence=%llu surface_bytes=%zu unlock=%d\n",
-               compressed?"UBWC3":"linear",(unsigned long long)fence,Bytes,unlock);
+               tri?"sysmem-vs-fs":(compressed?"UBWC3":"linear"),(unsigned long long)fence,Bytes,unlock);
         rc=7;
         if(fence && !unlock && !IOSurfaceLock(s,kIOSurfaceLockReadOnly,nullptr)){
             static constexpr uint32_t colors[]={0xff1a2642,0xff20c78d,0xffffbc30,0xffea4c58};
             auto data=(const uint32_t*)IOSurfaceGetBaseAddress(s);
             size_t matches=0;
-            if(data) for(size_t i=0;i<W*H;i++) matches+=data[i]==colors[(i%W)/64];
+            if(data) for(size_t i=0;i<W*H;i++){
+                if(!tri){matches+=data[i]==colors[(i%W)/64];continue;}
+                int x=int(i%W),y=int(i/W);
+                int left=143-y,right=112+y;
+                bool shouldPaint=y>=16 && y<112 && x>=left && x<right;
+                bool canPaint=y>=16 && y<112 && x>=left && x<=right;
+                if(x==left && y>=16 && y<112)shouldPaint=false;
+                matches+=(canPaint && data[i]==0xff00ff00) || (!shouldPaint && data[i]==0xff211812);
+            }
             printf("relocked_match=%zu/%zu seed=%u\n",matches,W*H,IOSurfaceGetSeed(s));
             int result=IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,nullptr);
             printf("renderer_pid=%d IOSurfaceID=%u\n",getpid(),IOSurfaceGetID(s));
@@ -154,6 +188,8 @@ static int render(io_service_t svc, SurfacePass pass, bool compressed) {
     CFRelease(s);
     return rc;
 }
+
+#include "metal-draw.inc"
 
 int main(int argc,char **argv){
     @autoreleasepool {
@@ -165,11 +201,18 @@ int main(int argc,char **argv){
         NSString *path=[NSString stringWithUTF8String:argv[1]];
         NSBundle *bundle=[NSBundle bundleWithPath:path];
         if(!bundle || ![bundle.bundleIdentifier isEqual:@"org.blu-sharky.NativeAdrenoMetal"]) return 65;
+        for(uint32_t i=0;i<_dyld_image_count();++i){
+            const auto img=_dyld_get_image_name(i);
+            if(img && strcasestr(img,"libllvm"))printf("preload=%s\n",img);
+        }
         void *h=dlopen(bundle.executablePath.fileSystemRepresentation,RTLD_NOW|RTLD_LOCAL);
         if(!h){ fprintf(stderr,"bundle: %s\n",dlerror()); return 66; }
         auto pass=(SurfacePass)dlsym(h,"nm_spx_surface_pass");
         auto open=(OpenDevice)dlsym(h,"nm_v2_device_create");
         auto close=(CloseDevice)dlsym(h,"nm_v2_device_destroy");
+        auto tri=(Triangle)dlsym(h,"nm_v2_spx_triangle");
+        auto info=(decltype(&nm_v2_device_get_info))dlsym(h,"nm_v2_device_get_info");
+        if(!tri || !info) return 69;
         Dl_info source{};
         if(!pass||!open||!close){
             fprintf(stderr,"symbols pass:%d open:%d close:%d error:%s\n",!!pass,!!open,!!close,dlerror());
@@ -177,7 +220,7 @@ int main(int argc,char **argv){
         }
         const char *want=bundle.executablePath.fileSystemRepresentation;
         struct stat actual{}, expected{};
-        for (auto fn : {(const void*)pass,(const void*)open,(const void*)close}) {
+        for (auto fn : {(const void*)pass,(const void*)open,(const void*)close,(const void*)tri,(const void*)info}) {
             if(!dladdr(fn,&source) || !source.dli_fname) {fprintf(stderr,"dladdr failed\n"); return 67;}
             fprintf(stderr,"source=%s expected=%s\n",source.dli_fname,want);
             // APFS union paths may differ. Require the same vnode, not a substring.
@@ -190,11 +233,21 @@ int main(int argc,char **argv){
         if(!svc) return 68;
         int rc=64;
         if(!strcmp(argv[2],"--device")){
-            void *device=nullptr;
+            NmV2Device *device=nullptr;
             const int32_t result=open(svc,&device);
             printf("nm_v2_device_create=%d device=%s\n",result,device?"present":"null");
-            rc=(!result && device)?0:78;
+            NmV2DeviceInfo d{};
+            rc=(!result && device && !info(device,&d) && d.chip_id==0x06080001 &&
+                d.va_start==(1ull<<32) && d.va_size==(1ull<<32) && d.gmem_bytes==(2u<<20)
+                && d.owned_coherent && d.address_space_generation)?0:78;
+            printf("device chip=%08x gen=%llu gmem=%u coherent=%u va=%llx+%llx\n",
+                   d.chip_id,(unsigned long long)d.address_space_generation,d.gmem_bytes,
+                   d.owned_coherent,(unsigned long long)d.va_start,(unsigned long long)d.va_size);
             if(device) close(device);
+        }else if(!strcmp(argv[2],"--metal")||!strcmp(argv[2],"--metal-alt")){
+            rc=metalDraw(svc,want,!strcmp(argv[2],"--metal-alt"));
+        }else if(!strcmp(argv[2],"--triangle")){
+            rc=render(svc,pass,false,tri,open,close);
         }else if(!strcmp(argv[2],"--linear")||!strcmp(argv[2],"--ubwc")){
             rc=render(svc,pass,!strcmp(argv[2],"--ubwc"));
         }

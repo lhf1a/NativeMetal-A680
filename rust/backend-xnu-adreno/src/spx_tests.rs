@@ -291,3 +291,17 @@ fn spx_bgra8_rejects_skips_padding_corruption_and_reset() {
         }
     }
 }
+
+#[test]
+fn spx_graphics_queue_checks_the_real_board_contract() {
+    let dev = XnuAdrenoBackend::open_a680(Peer::default(), 1).unwrap();
+    assert_eq!(dev.device_info().chip_id, SQ2_CHIP);
+    assert_ne!(dev.queue_id(), 0);
+    assert!(!dev.pm4_ring_active());
+    assert!(XnuAdrenoBackend::new(Peer::default(), 1).is_err());
+    assert!(XnuAdrenoBackend::open_a680(MockXnuTransport::default(), 1).is_err());
+    assert!(XnuAdrenoBackend::open_a680(Peer::default(), 0).is_err());
+    let mut bad = Peer::default();
+    bad.info.ubwc_version = 4;
+    assert!(matches!(XnuAdrenoBackend::open_a680(bad, 1), Err(Error::AbiMismatch(_))));
+}
