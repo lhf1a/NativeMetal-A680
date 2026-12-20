@@ -49,7 +49,7 @@ def main():
         a.error('insufficient build space')
     sdk=sp.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()
     air=ROOT/'cpp/air-to-nir'
-    clang=['clang++','-target','arm64-apple-macos27.0','-mbranch-protection=none','-isysroot',sdk]
+    clang=['clang++','-target','arm64-apple-macos27.0','-mcpu=cortex-a76','-mbranch-protection=none','-isysroot',sdk]
     cflags=['-std=c++20','-O2','-fPIC','-g0','-include',HERE/'arm64_only.h','-DNM_AIR_HAS_MESA=1',
             *['-D'+x for x in ABI],'-I',ROOT/'schema/include','-I',air/'include','-I',air/'src','-I',air/'tests']
     for base,dirs in [(src,'include src src/compiler src/compiler/nir src/compiler/spirv src/freedreno src/freedreno/common src/freedreno/ir3'),
@@ -62,7 +62,7 @@ def main():
                  CARGO_HOME=str(w/'cargo'),CARGO_TARGET_DIR=str(w/'target'),
                  CARGO_NET_OFFLINE='true',CARGO_INCREMENTAL='0',CARGO_PROFILE_RELEASE_LTO='false',
                  CARGO_PROFILE_RELEASE_PANIC='abort',MACOSX_DEPLOYMENT_TARGET='27.0',
-                 SDKROOT=sdk,RUSTFLAGS='-C target-cpu=generic')
+                 SDKROOT=sdk,RUSTFLAGS='-C target-cpu=cortex-a76')
         env.pop('NM_SPX_SCALE_OUT',None)
         for key in ('CARGO_ENCODED_RUSTFLAGS','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER'):
             env.pop(key,None)

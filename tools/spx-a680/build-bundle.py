@@ -11,6 +11,7 @@ import plistlib
 import shutil
 import subprocess as sp
 import tempfile
+import sys
 import tomllib
 
 from audit import check
@@ -31,7 +32,8 @@ def stage_std_inputs(home):
             raise RuntimeError('unexpected rust-src input: '+str(rel))
         dst=home/'registry'/rel
         dst.parent.mkdir(parents=True,exist_ok=True)
-        dst.write_bytes(data)
+        if not dst.is_file() or dst.read_bytes()!=data:
+            dst.write_bytes(data)
     index=Path('index')/name
     stage(index/'config.json')
     for pkg in tomllib.loads(locked.read_text())['package']:
@@ -74,8 +76,26 @@ def main():
             cflags.extend(['-isystem',prefix/path])
     with tempfile.TemporaryDirectory(dir=slot,prefix='nm-build-') as tmp:
         w=Path(tmp)
-        env=dict(os.environ,TMPDIR=tmp,COPYFILE_DISABLE='1',CLANG_MODULE_CACHE_PATH=str(w/'modules'),CARGO_HOME=str(w/'cargo'),
-                 CARGO_TARGET_DIR=str(w/'target'),CARGO_NET_OFFLINE='true',CARGO_INCREMENTAL='0',
+        # Single bounded, disposable NFS Cargo cache; no bundles or images.
+        cache=w
+        if os.environ.get('SPX_SESSION_CACHE')=='1':
+            cache=ws/'tmp/spx-gen6-cache'
+            if cache.resolve()!=cache or cache.is_symlink():
+                raise RuntimeError('cache must be on the same NFS tree')
+            tag=cache/'.spx-owner'
+            if not cache.exists():
+                cache.mkdir(mode=0o700)
+                tag.write_text('spx-gen6-v1')
+            if not tag.is_file() or tag.is_symlink() or tag.read_text()!='spx-gen6-v1':
+                raise RuntimeError('unowned cache')
+        def check_cache():
+            if cache!=w:
+                usage=int(sp.check_output(['du','-sk',cache],text=True).split()[0])
+                if usage>1024*1024: raise RuntimeError('cache exceeds 1 GiB')
+                print('Cargo cache KiB:',usage)
+        check_cache()
+        env=dict(os.environ,TMPDIR=tmp,COPYFILE_DISABLE='1',CLANG_MODULE_CACHE_PATH=str(w/'modules'),CARGO_HOME=str(cache/'cargo'),
+                 CARGO_TARGET_DIR=str(cache/'target'),CARGO_NET_OFFLINE='true',CARGO_INCREMENTAL='0',
                  CARGO_PROFILE_RELEASE_LTO='false',CARGO_PROFILE_RELEASE_PANIC='abort',
                  MACOSX_DEPLOYMENT_TARGET='27.0',SDKROOT=sdk,RUSTFLAGS='-C target-cpu=cortex-a76')
         for key in ('RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','CARGO_ENCODED_RUSTFLAGS'):
@@ -83,13 +103,19 @@ def main():
         def run(args):
             return sp.run(list(map(str,args)),cwd=ROOT,env=env,check=True)
         def build_rust():
-            stage_std_inputs(w/'cargo')
+            stage_std_inputs(cache/'cargo')
             # Same plain-ARM64 std rebuild as the working §33 port: the
             # precompiled Apple Rust std includes RCpc2 atomics on this host.
             env2=dict(env,RUSTC_BOOTSTRAP='1',CARGO_PROFILE_RELEASE_CODEGEN_UNITS='8')
             sp.run(['cargo','build','-Z','build-std=std,panic_abort','--offline','--locked','--release','--target',TRIPLE,
                  '-p','native-metal-v2-ffi','--features','native-metal-v2-ffi/spx-a680'],cwd=ROOT,env=env2,check=True)
-            return w/'target'/TRIPLE/'release/libnative_metal_v2_ffi.a'
+            check_cache()
+            return cache/'target'/TRIPLE/'release/libnative_metal_v2_ffi.a'
+        if sys.argv[1:]==['--warm-rust']:
+            if cache==w: raise RuntimeError('no cache selected')
+            build_rust()
+            return
+        if sys.argv[1:]: raise RuntimeError("unexpected build arguments")
         def compile_one(f):
             out=w/(f.name+'.o')
             extra = (['-fobjc-arc','-fno-objc-exceptions','-fno-objc-arc-exceptions',
@@ -144,17 +170,8 @@ def main():
         check(exe)
         print('MH_BUNDLE ARM64',exe.stat().st_size,hashlib.sha256(exe.read_bytes()).hexdigest())
         print('Link audit only. No A680 render qualification. No firmware update.')
-        fixture=ws/'unixnu-ws/build/adreno-metal-bridge/runtime_examples.air'
-        if hashlib.sha256(fixture.read_bytes()).hexdigest()!='bbe37dc22a4d976288d72bc230c36145118fa8193d9e4f8f7a045b3e62755914':
-            raise RuntimeError('unexpected runtime_examples.air input')
-        client=w/'spx-window'
-        run([*base,*flags,'-fobjc-arc','-fno-objc-exceptions','-fno-objc-msgsend-selector-stubs',
-             '-I',air/'tests',HERE/'window.mm',air/'src/mtlb_parser.cpp',
-             '-Xlinker','-sectcreate','-Xlinker','__TEXT','-Xlinker','__spx_air','-Xlinker',fixture,
-             '-framework','AppKit','-framework','Metal','-framework','IOKit','-framework','IOSurface',
-             '-framework','QuartzCore','-framework','Foundation','-o',client])
-        check(client)
-        run(['codesign','--verify','--strict',client])
+        from client import build_client
+        client=build_client(w, ws, run, base, flags, air)
         client.rename(slot/client.name)
         bundle.rename(slot/bundle.name)
 

@@ -39,8 +39,9 @@ static int metalDraw(io_service_t svc, const char *image, bool alternate) {
            desc.vertexFunction.name.UTF8String,desc.fragmentFunction.name.UTF8String);
     MTLRenderPipelineDescriptor *invalid=[desc copy];
     invalid.colorAttachments[0].blendingEnabled=YES;
+    invalid.colorAttachments[0].sourceRGBBlendFactor=MTLBlendFactorBlendColor;
     if([device newRenderPipelineStateWithDescriptor:invalid error:&error])return 38;
-    printf("unsupported blend rejected\n");
+    printf("unsupported constant blend rejected\n");
     NSDictionary *cfg=@{(id)kIOSurfaceWidth:@(W),(id)kIOSurfaceHeight:@(H),
         (id)kIOSurfaceBytesPerRow:@(Stride),(id)kIOSurfaceBytesPerElement:@4,
         (id)kIOSurfaceAllocSize:@(Bytes),(id)kIOSurfacePixelFormat:@(0x42475241)};

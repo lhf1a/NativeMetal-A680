@@ -2552,6 +2552,16 @@ bool count_ssa_def_cb(nir_def *def, void *state) {
     return true;
 }
 
+static uint64_t stage_budget(uint32_t chip, bool compute, bool post) {
+    // SQ2 has 8 GiB shared with the desktop. Do not use the A7xx
+    // uber-shader budget for Gen6 with no private scratch. Bound the
+    // block x SSA estimate to 256/128 MiB (pre/post) per compilation.
+    // Apply after AIR specialization, never by symbol name or input hash.
+    if (chip == NM_AIR_CHIP_ADRENO_680_1)
+        return post ? 16ull*1024*1024 : 32ull*1024*1024;
+    return ir3_spill_matrix_limit_for_stage(compute,post);
+}
+
 bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
                                      uint64_t limit,
                                      const char *phase,
@@ -5993,7 +6003,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
             nir_opt_combine_stores(nir, nir_var_function_temp);
             nir_lower_vars_to_ssa(nir);
             nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
-            const uint64_t pre_limit = ir3_spill_matrix_limit_for_stage(
+            const uint64_t pre_limit = stage_budget(chip_id,
                 nir->info.stage == MESA_SHADER_COMPUTE, false);
             if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "post-unroll", budget_err)) {
                 return false;
@@ -6267,7 +6277,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                           nir_move_const_undef | nir_move_copies | nir_move_load_ubo |
                           (s_no_sink_alu ? 0 : nir_move_alu)));
 
-    const uint64_t pre_limit = ir3_spill_matrix_limit_for_stage(
+    const uint64_t pre_limit = stage_budget(chip_id,
         nir->info.stage == MESA_SHADER_COMPUTE, false);
     if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "pre-finalize", budget_err)) {
         return false;
@@ -11448,7 +11458,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // ir3_shader_from_nir -> ir3_ra -> ir3_spill::compute_next_distance() allocates
     // 2 * sizeof(unsigned) * block_count * definitions_count (~8B per pair).
     std::string spill_budget_err;
-    const uint64_t post_limit = ir3_spill_matrix_limit_for_stage(
+    const uint64_t post_limit = stage_budget(chip_id,
         nir->info.stage == MESA_SHADER_COMPUTE, true);
     if (exceeds_ir3_spill_matrix_budget(nir, post_limit, "post-finalize", spill_budget_err)) {
         ralloc_free(nir);
@@ -11685,7 +11695,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (w128_retry_nir) ralloc_free(w128_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+        res.error_detail = "ir3_shader_get_variant failed to emit IR3 binary";
         return res;
     }
 

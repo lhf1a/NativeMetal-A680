@@ -39610,7 +39610,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     static dispatch_once_t sDisableUbwcOnce;
     dispatch_once(&sDisableUbwcOnce, ^{
         const char *env = getenv("NATIVE_METAL_DISABLE_UBWC");
+#ifdef NM_SPX_GEN6
+        sDisableUbwc = YES; // A7xx UBWC4 is never a valid SPX allocation policy.
+        (void)env;
+#else
         sDisableUbwc = (env != nullptr && env[0] == '1');
+#endif
     });
 
     // Allocate the entire physical texture (including mips, padding and
@@ -45368,10 +45373,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (st->_devInfo.chip_id == NM_AIR_CHIP_ADRENO_680_1) {
         const auto color = descriptor.colorAttachments[0];
         if (sampleCount!=1 || reqSampleCount!=1 || logicOpEnabled || openGLModeEnabled ||
-            descriptor.depthAttachmentPixelFormat!=MTLPixelFormatInvalid ||
+            (descriptor.depthAttachmentPixelFormat!=MTLPixelFormatInvalid &&
+             descriptor.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float) ||
             descriptor.stencilAttachmentPixelFormat!=MTLPixelFormatInvalid ||
-            color.pixelFormat!=MTLPixelFormatBGRA8Unorm || color.blendingEnabled ||
-            color.writeMask!=MTLColorWriteMaskAll || !vsFn->_hasAirCompiled || !fsFn->_hasAirCompiled ||
+            (color.pixelFormat!=MTLPixelFormatBGRA8Unorm && color.pixelFormat!=MTLPixelFormatRGBA8Unorm) ||
+            (color.blendingEnabled && (color.sourceRGBBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
+             color.sourceAlphaBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
+             color.destinationRGBBlendFactor>MTLBlendFactorOneMinusDestinationAlpha ||
+             color.destinationAlphaBlendFactor>MTLBlendFactorOneMinusDestinationAlpha)) ||
+            !vsFn->_hasAirCompiled || !fsFn->_hasAirCompiled ||
             !nm_spx_validate_stages(&vsFn->_airCompiled,&fsFn->_airCompiled)) {
             if(error)*error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"Unsupported A680 SYSMEM pipeline");
             return nil;

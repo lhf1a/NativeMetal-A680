@@ -142,7 +142,8 @@ Historical surface checkpoint (4dbafcf, §33, 26C5035r):
   compositor or a general render pipeline. AppKit still uses the installed
   system graphics stack. Neither the legacy dylib nor a second renderer is
   linked into the new plugin.
-## A680.1 V2 SYSMEM and Metal API checkpoint
+
+## Historical A680.1 V2 SYSMEM and Metal API checkpoint (125b54c)
 
 Use the NFS Mac host with the §33 plain arm64 baseline. Rust must include
 `rust-src` and the local sparse registry inputs for its locked std dependencies.
@@ -180,10 +181,61 @@ does not write a marker to the system. Never install this client or its AIR inpu
 The isolated Metal render process reported no legacy driver images. The
 separate AppKit client and the existing WindowServer still use the installed
 desktop driver. This does NOT establish compositor replacement. Do not promote
-the image: unsupported PSOs, blended/textured layers, multi-draw passes and
-native-only desktop composition remain release blockers. No device activation
-is implied by the structural bundle checks or by visible client windows.
+an image on the basis of structural bundle checks or visible client windows.
+
+## Gen6 multi-draw and application compositor
+
+* Rebuild using the same NFS entry with an empty `next`. An optional
+  `SPX_SESSION_CACHE=1` retains a single marked, disposable Cargo directory
+  on NFS between builds. Remove this build-only cache at session end.
+* Render PSOs use vertex and fragment reflection, not a shader name list.
+  The initial triangle emitter remains an independent reference. The regular
+  NMCB path supports bounded triangle lists/strips, indexed draws, VFD, UBO
+  and texture tables, separate RGB/alpha factors and operations, scissor
+  and viewport, clear/load/store and color feedback. The per-IB caps are
+  256 draws, 32 passes and 4096 commands, not performance guarantees.
+  One linear BGRA8/RGBA8Unorm target (at most 4096 per dimension), optional
+  D32Float tiled depth, one sample. No MRT, stencil, general UBWC 3 rendering,
+  private shader scratch or A7xx UBWC 4. The UBWC smoke path is separate.
+* Use direct ST6_UBO rather than the compiler's promoted-uniform convention.
+  The SPX compiler cannot allocate private scratch; reject excess pressure
+  before IR3 spill. Bound the block-count times SSA-definition estimate
+  to 32/16 Mi pairs before/after NIR finalization, not a process RSS limit.
+  Rejections are errors, never a switch to another driver.
+* `--texture`, `--linear-filter`, `--blend`, `--multi-pass`, `--layers`
+  run actual Metal encoder work. The 512x256 tests compare all 131072 pixels
+  against a separate CPU reference on iterations 0 and 9, then hand the
+  IOSurface to a display-only client. No CPU rendering into the output.
+* `--bench` uses this checkout's [nm-gpubench](../nm-gpubench/README.md).
+  The temporary adapter supplies the selected device in place of the system
+  default; no changes to the original test file, shaders, scoring or readback.
+  Full mode initializes all PSOs, uses 5 warmups/60 timed samples for the
+  timed scenes and runs all 7 checks. Only the per-case diagnostic modes
+  lazily initialize a subset of PSOs; do not use them as release evidence.
+  Wall-clock times on the SPX are not comparisons to a reference A7xx device.
+* `--ca` and `--ca-texture` request Apple's CARenderer with the candidate's
+  queue and IOSurface, moving a translucent layer over an sRGB background
+  or striped source surface. Validate each frame and include teardown;
+  account for asynchronous pipeline compilation separately. The test process
+  has a time and footprint guard. It is **not WindowServer**.
+* Only per-candidate evidence from a genuinely native desktop can satisfy
+  `native_compositor`. The installed compositor and the display child still
+  use the old stack. Never mark the diagnostic bundle desktop-qualified.
 
 Upstream: [NativeMetal](https://github.com/UniXNU/NativeMetal) and the
 [UniXNU GPU porting guide](https://unixnu.com/porting/gpu). This fork is independent;
 its board support is not an upstream verification claim.
+
+SPX result (0x17b, 26C5035r, A680.1): the 7 benchmark cases and five
+application modes above passed. Both CA modes **failed**. The sRGB case
+produced eight correct moving frames and a visible window, but asynchronous
+creation of the generic `fixed_frag_lph_cpf` fragment function aborted the
+client. The textured CA case never completed a frame. The generic input
+had 4,840 blocks and 28,925 definitions. The unconstrained attempt entered
+IR3 spill, reached a 2.4 GiB physical footprint and stalled on renderer
+destruction. Disabling private scratch alone exposed an RA failure; the
+SQ2 budget now rejects that shader before finalization. This is not a fix
+for that shader. Do not remove the guard to bypass the failure. Remaining:
+reduce generic IR pressure / support bounded scratch and large programs,
+pass both CA cases including teardown, then demonstrate actual native
+WindowServer operation independently of the application renderer.

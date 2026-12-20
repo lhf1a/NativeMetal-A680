@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 #include <algorithm>
 #import <QuartzCore/QuartzCore.h>
+#import <QuartzCore/CARenderer.h>
 #import <IOSurface/IOSurface.h>
 #import <IOKit/IOKitLib.h>
 #include <dlfcn.h>
@@ -48,7 +49,7 @@ static int show(IOSurfaceRef surface, bool compressed) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [NSApp finishLaunching];
-    NSWindow *win=[[NSWindow alloc] initWithContentRect:NSMakeRect(150,150,W,H)
+    NSWindow *win=[[NSWindow alloc] initWithContentRect:NSMakeRect(150,150,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface))
               styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     win.releasedWhenClosed=NO;
     win.ignoresMouseEvents=YES;
@@ -123,7 +124,8 @@ static int displayChild(const char *idstr, bool ubwc) {
     for(unsigned i=0;i<n;i++)if(ports[i])mach_port_deallocate(mach_task_self(),ports[i]);
     vm_deallocate(mach_task_self(),(vm_address_t)ports,n*sizeof(mach_port_t));
     if(!surface || IOSurfaceGetID(surface)!=strtoul(idstr,nullptr,10) ||
-       IOSurfaceGetWidth(surface)!=W || IOSurfaceGetHeight(surface)!=H) return 22;
+       !((IOSurfaceGetWidth(surface)==W && IOSurfaceGetHeight(surface)==H) ||
+         (IOSurfaceGetWidth(surface)==512 && IOSurfaceGetHeight(surface)==256))) return 22;
     int rc=show(surface,ubwc);
     CFRelease(surface);
     return rc;
@@ -190,6 +192,7 @@ static int render(io_service_t svc, SurfacePass pass, bool compressed,
 }
 
 #include "metal-draw.inc"
+#include "layer-test.inc"
 
 int main(int argc,char **argv){
     @autoreleasepool {
@@ -246,6 +249,11 @@ int main(int argc,char **argv){
             if(device) close(device);
         }else if(!strcmp(argv[2],"--metal")||!strcmp(argv[2],"--metal-alt")){
             rc=metalDraw(svc,want,!strcmp(argv[2],"--metal-alt"));
+        }else if(!strncmp(argv[2],"--bench",7)||!strcmp(argv[2],"--blend")||
+                 !strcmp(argv[2],"--texture")||!strcmp(argv[2],"--layers")||!strcmp(argv[2],"--ca")||
+                 !strcmp(argv[2],"--ca-texture")||
+                 !strcmp(argv[2],"--linear-filter")||!strcmp(argv[2],"--multi-pass")){
+            rc=runLayers(svc,want,argv[2]);
         }else if(!strcmp(argv[2],"--triangle")){
             rc=render(svc,pass,false,tri,open,close);
         }else if(!strcmp(argv[2],"--linear")||!strcmp(argv[2],"--ubwc")){

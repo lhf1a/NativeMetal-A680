@@ -97,7 +97,7 @@ int main(int argc, char **argv) {
    mask|=1u<<x.stage;
   }
 #ifdef NM_SPX_EMBED_AIR
-  if(st==NM_AIR_OK && !std::strncmp(x.name,"colored_",8)) {
+  if(st==NM_AIR_OK && x.stage<2) {
    printf("stage=%u full=%u half=%u branch=%u flags=%x const=%u blocks=%u pvt=%u attr=%u varying=%u total=%u sys=%u pre=%u imm=%u m0=%u mask=%u vert=%u inst=%u pos=%u ij0=%u sysregs=%u\n",
           r.stage,r.full_reg_footprint,r.half_reg_footprint,r.branchstack,r.flags,r.constlen_vec4s,
           r.instrlen_blocks,r.pvtmem_size_bytes,r.attr_in,r.varying_in,r.total_in,r.sysval_in,
@@ -108,6 +108,9 @@ int main(int argc, char **argv) {
     printf("binding index=%u slot=%u set=%u kind=%u access=%u type=%u\n",
            b.metal_index,b.desc_slot,b.desc_set,b.kind,b.access,b.type_size);
    }
+   printf("GFX coord=%u zw=%u mask=%x mrt_half=%x samp=%u inline=%u uav=%u sizes=%u/%u\n",
+          r.fs_coord_xy_regid,r.fs_coord_zw_regid,r.fs_fragcoord_compmask,r.fs_mrt_half_mask,
+          r.num_samp,r.inline_sampler_count,r.num_uavs,r.sizedwords,r.binary_bytes);
    if(std::getenv("NM_SPX_DUMP_GFX") && sh.disasm_utf8) printf("%.*s\n",int(sh.disasm_bytes),sh.disasm_utf8);
    if(x.stage==0){vs=sh;continue;}
    NmAirVsFsLinkage l{};
@@ -115,12 +118,13 @@ int main(int argc, char **argv) {
    printf("VPC link=%d stride=%u nonpos=%u pos=%u out=%u out0=%08x dst0=%08x interp=%08x varmask=%x\n",
           int(link),l.stride_in_vpc,l.num_nonpos_var,l.pos_loc,l.vs_out_count,l.vs_out_reg[0],
           l.vs_vpc_dst[0],l.vpc_interp_mode[0],l.varmask[0]);
-   nm_air_shader_free(&vs);
+
    if(link!=NM_AIR_OK) return 10;
   }
 #endif
   nm_air_shader_free(&sh);
  }
+ nm_air_shader_free(&vs);
  nm_air_compiler_destroy(c);
  printf("AIR tests %u/%zu stage_mask=%x\n",good,sizeof(set)/sizeof(*set),mask);
  return mask==7 && good==6 ? 0 : 6;

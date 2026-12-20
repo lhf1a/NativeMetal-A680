@@ -327,6 +327,17 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
+#if defined(NM_SPX_GEN6)
+    // SPX uses direct ST6_UBO. Mesa's UBO->uniform promotion instead expects
+    // a driver upload for every promoted range. Set the option once for this
+    // separately linked Gen6 bundle, after IR3 initializes its local flags.
+    static std::once_flag gen6_options;
+    std::call_once(gen6_options,[&]{
+        ctx->ir3=ir3_compiler_create(nullptr,&ctx->dev_id,&ctx->dev_info,&opts);
+        ir3_shader_debug=static_cast<enum ir3_shader_debug>(ir3_shader_debug|IR3_DBG_NOUBOOPT);
+    });
+    if(!ctx->ir3)
+#endif
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
@@ -362,6 +373,16 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
+#if defined(NM_SPX_GEN6)
+    // No SP_{VS,PS}_PVT_MEM_BASE is allocated by the A680 emitter.
+    // Reject excessive pressure in IR3 RA, before attempting to spill.
+    // Waiting until reflection is too late for speculative CA pipelines.
+    if (spx) {
+        for (auto *c : {ctx->ir3,ctx->ir3_safe,ctx->ir3_gfx,ctx->ir3_gfx_safe,
+                        ctx->ir3_nosalu,ctx->ir3_nosalu_safe})
+            if (c) c->has_pvtmem = false;
+    }
+#endif
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
@@ -619,6 +640,9 @@ const char *nm_air_compiler_revision(void) {
         std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
+#ifdef NM_SPX_GEN6
+        tag += "-g6ubo1-nopvt-lim1";
+#endif
         if (force_fine_deriv) tag += "-finederiv";
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
@@ -2663,6 +2687,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 #else
     void *ir3_handle = nullptr;
     void *ir3_safe_handle = nullptr;
+#endif
+#ifdef NM_SPX_GEN6
+    if (std::getenv("NM_SPX_TRACE_BATCH"))
+        std::fprintf(stderr,"SPX compile stage=%d entry=%.120s\n",int(entry->stage),entry->func_name.c_str());
 #endif
     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
         ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
